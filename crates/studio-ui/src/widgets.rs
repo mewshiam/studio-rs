@@ -30,31 +30,40 @@ impl TallyState {
     }
 }
 
-/// Quiet hairline tally pill with a crisp vector status dot always on the left (even inside right-to-left rows).
+/// Quiet hairline tally pill with a crisp vector status dot always on the left.
+/// Uses exact allocated size + painter so it never reverses or stretches inside `right_to_left` rows.
 pub fn tally_badge(ui: &mut Ui, state: TallyState, label: &str) {
     let dot_color = state.dot_color();
-    Frame::new()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
-        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
-        .inner_margin(Margin::symmetric(9, 4))
-        .show(ui, |ui| {
-            ui.set_min_height(16.0);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (dot_rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 3.1, dot_color);
-                ui.label(
-                    RichText::new(label)
-                        .color(if matches!(state, TallyState::Offline) {
-                            TEXT_MUTED
-                        } else {
-                            TEXT_PRIMARY
-                        })
-                        .size(11.5),
-                );
-            });
-        });
+    let text_color = if matches!(state, TallyState::Offline) {
+        TEXT_MUTED
+    } else {
+        TEXT_PRIMARY
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(11.5), text_color);
+    let pad_x = 9.0_f32;
+    let dot_d = 6.2_f32;
+    let dot_gap = 6.0_f32;
+    let height = 26.0_f32;
+    let width = pad_x + dot_d + dot_gap + galley.size().x + pad_x;
+
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(RADIUS_CONTROL), BG_CARD);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(RADIUS_CONTROL),
+        Stroke::new(1.0_f32, HAIRLINE_STRONG),
+        StrokeKind::Inside,
+    );
+    let dot_center = pos2(rect.left() + pad_x + dot_d * 0.5, rect.center().y);
+    painter.circle_filled(dot_center, dot_d * 0.5, dot_color);
+    let text_pos = pos2(
+        rect.left() + pad_x + dot_d + dot_gap,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, text_color);
 }
 
 /// Grouped graphite surface card with sentence-case title and optional right-side header control.
@@ -219,22 +228,27 @@ pub fn bypass_button(ui: &mut Ui, active: bool) -> Response {
     }
 }
 
-/// Small keyboard shortcut keycap (always left-to-right centered).
+/// Small keyboard shortcut keycap using exact allocated size + painter (never expands inside `right_to_left`).
 pub fn keycap(ui: &mut Ui, text: &str) {
-    Frame::new()
-        .fill(BG_RAISED)
-        .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
-        .corner_radius(CornerRadius::same(RADIUS_KEYCAP))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(text)
-                        .font(FontId::monospace(10.5))
-                        .color(TEXT_SECONDARY),
-                );
-            });
-        });
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::monospace(10.5), TEXT_SECONDARY);
+    let width = galley.size().x + 12.0;
+    let height = 20.0_f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(RADIUS_KEYCAP), BG_RAISED);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(RADIUS_KEYCAP),
+        Stroke::new(1.0_f32, HAIRLINE_STRONG),
+        StrokeKind::Inside,
+    );
+    let text_pos = pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, TEXT_SECONDARY);
 }
 
 /// 24-segment hardware LED VU meter with exact custom-painted dB scale marks (never overflows).
