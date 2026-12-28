@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/capture-win",
+    "crates/compositor",
+    "crates/net-transport",
+    "crates/studio-node",
+    "crates/operator-desk",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["studio-rs"]
+
+[workspace.dependencies]
+protocol = { path = "crates/protocol" }
+capture-win = { path = "crates/capture-win" }
+compositor = { path = "crates/compositor" }
+net-transport = { path = "crates/net-transport" }
+
+egui = "0.31"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+egui-winit = "0.31"
+egui-wgpu = "0.31"
+wgpu = "24"
+winit = "0.30"
+
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Media_MediaFoundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_Storage_Xps",
+] }
+
+cpal = "0.15"
+ringbuf = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bincode = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+jpeg-encoder = "0.6"
+zune-jpeg = "0.4"
+cosmic-text = "0.12"
+arboard = "3"
+rfd = "0.15"
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+raw-window-handle = "0.6"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

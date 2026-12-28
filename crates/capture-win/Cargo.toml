@@ -1,0 +1,12 @@
+[package]
+name = "capture-win"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+protocol.workspace = true
+windows.workspace = true
+cpal.workspace = true
+ringbuf.workspace = true
+tracing.workspace = true
+anyhow.workspace = true

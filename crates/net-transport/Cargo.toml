@@ -1,0 +1,11 @@
+[package]
+name = "net-transport"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+protocol.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+bincode.workspace = true

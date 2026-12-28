@@ -1,0 +1,405 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use uuid::Uuid;
+
+pub const DEFAULT_PORT: u16 = 9420;
+pub const MAX_FRAME_SIZE: usize = 32 * 1024 * 1024;
+pub const TEST_PATTERN_DEVICE_ID: &str = "__test_pattern__";
+
+pub type OverlayId = Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowOrigin {
+    LocalNode,
+    RemoteOperator,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum OverlayKind {
+    Text {
+        content: String,
+        font_size: f32,
+        text_color: [u8; 4],
+        bg_color: [u8; 4],
+        padding: f32,
+    },
+    Image {
+        name: String,
+        width: u32,
+        height: u32,
+    },
+    LiveWindow {
+        source_label: String,
+        origin: WindowOrigin,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayTransform {
+    /// Normalized left position [0.0..1.0]
+    pub x: f32,
+    /// Normalized top position [0.0..1.0]
+    pub y: f32,
+    /// Normalized width [0.02..1.0]
+    pub width: f32,
+    /// Normalized height [0.02..1.0]
+    pub height: f32,
+    /// Normalized crop [left, top, right, bottom], each in [0.0..0.49]
+    pub crop: [f32; 4],
+    /// Opacity [0.0..1.0]
+    pub opacity: f32,
+    /// Z-order; higher values render on top
+    pub z_index: i32,
+    pub visible: bool,
+    pub show_on_projector: bool,
+}
+
+impl Default for OverlayTransform {
+    fn default() -> Self {
+        Self {
+            x: 0.1,
+            y: 0.1,
+            width: 0.35,
+            height: 0.2,
+            crop: [0.0, 0.0, 0.0, 0.0],
+            opacity: 1.0,
+            z_index: 10,
+            visible: true,
+            show_on_projector: true,
+        }
+    }
+}
+
+impl OverlayTransform {
+    pub fn clamped(mut self) -> Self {
+        self.x = self.x.clamp(-0.5, 0.98);
+        self.y = self.y.clamp(-0.5, 0.98);
+        self.width = self.width.clamp(0.02, 1.5);
+        self.height = self.height.clamp(0.02, 1.5);
+        for c in &mut self.crop {
+            *c = c.clamp(0.0, 0.49);
+        }
+        self.opacity = self.opacity.clamp(0.0, 1.0);
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlaySpec {
+    pub id: OverlayId,
+    pub name: String,
+    pub kind: OverlayKind,
+    pub transform: OverlayTransform,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_synthetic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TelemetrySnapshot {
+    pub capture_fps: f32,
+    pub render_fps: f32,
+    pub capture_width: u32,
+    pub capture_height: u32,
+    pub pixel_format: String,
+    pub frame_latency_ms: f32,
+    pub signal_locked: bool,
+    pub connected_operators: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodeStateSnapshot {
+    pub video_devices: Vec<CaptureDeviceInfo>,
+    pub active_video_device: String,
+
+    pub audio_inputs: Vec<AudioDeviceInfo>,
+    pub audio_outputs: Vec<AudioDeviceInfo>,
+    pub active_audio_input: Option<String>,
+    pub active_audio_output: Option<String>,
+    pub audio_passthrough: bool,
+    pub audio_gain: f32,
+    pub audio_muted: bool,
+    pub audio_peak_level: f32,
+
+    pub monitors: Vec<MonitorInfo>,
+    pub projector_monitor_index: usize,
+    pub projector_enabled: bool,
+    pub projector_topmost: bool,
+    pub confine_cursor_to_primary: bool,
+    pub clean_feed_bypass: bool,
+
+    pub local_windows: Vec<WindowInfo>,
+    pub overlays: Vec<OverlaySpec>,
+    pub telemetry: TelemetrySnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ClientMessage {
+    Auth {
+        token: String,
+        client_name: String,
+    },
+    SelectVideoDevice(Option<String>),
+    SetAudioConfig {
+        input: Option<String>,
+        output: Option<String>,
+        passthrough: bool,
+        gain: f32,
+        muted: bool,
+    },
+    SetProjector {
+        enabled: bool,
+        monitor_index: usize,
+        topmost: bool,
+        confine_cursor_to_primary: bool,
+    },
+    SetCleanFeedBypass(bool),
+    UpsertOverlay(OverlaySpec),
+    RemoveOverlay(OverlayId),
+    UploadImage {
+        overlay_id: OverlayId,
+        png_or_jpeg: Vec<u8>,
+    },
+    PushLiveFrame {
+        overlay_id: OverlayId,
+        width: u32,
+        height: u32,
+        jpeg_bytes: Vec<u8>,
+    },
+    StartLocalWindowCapture {
+        overlay_id: OverlayId,
+        hwnd: isize,
+    },
+    RefreshDevices,
+    Ping(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ServerMessage {
+    AuthResult {
+        ok: bool,
+        error: Option<String>,
+    },
+    StateSnapshot(NodeStateSnapshot),
+    PreviewFrame {
+        width: u32,
+        height: u32,
+        timestamp_ms: u64,
+        jpeg_bytes: Vec<u8>,
+    },
+    Pong(u64),
+}
+
+#[derive(Debug, Error)]
+pub enum ProtocolError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Codec(#[from] bincode::Error),
+    #[error("frame too large: {0} bytes (max {MAX_FRAME_SIZE})")]
+    FrameTooLarge(usize),
+}
+
+pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
+    let payload = bincode::serialize(msg)?;
+    if payload.len() > MAX_FRAME_SIZE {
+        return Err(ProtocolError::FrameTooLarge(payload.len()));
+    }
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+pub fn decode_payload<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ProtocolError> {
+    Ok(bincode::deserialize(bytes)?)
+}
+
+pub async fn write_frame<W, T>(writer: &mut W, msg: &T) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let frame = encode_frame(msg)?;
+    writer.write_all(&frame).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_SIZE {
+        return Err(ProtocolError::FrameTooLarge(len));
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    decode_payload(&payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip_client(msg: ClientMessage) {
+        let encoded = encode_frame(&msg).expect("encode client");
+        let len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
+        assert_eq!(len, encoded.len() - 4);
+        let decoded: ClientMessage = decode_payload(&encoded[4..]).expect("decode client");
+        assert_eq!(msg, decoded);
+    }
+
+    fn roundtrip_server(msg: ServerMessage) {
+        let encoded = encode_frame(&msg).expect("encode server");
+        let len = u32::from_le_bytes(encoded[..4].try_into().unwrap()) as usize;
+        assert_eq!(len, encoded.len() - 4);
+        let decoded: ServerMessage = decode_payload(&encoded[4..]).expect("decode server");
+        assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn client_messages_roundtrip() {
+        let id = Uuid::new_v4();
+        roundtrip_client(ClientMessage::Auth {
+            token: "secret-123".into(),
+            client_name: "Operator Desk".into(),
+        });
+        roundtrip_client(ClientMessage::SelectVideoDevice(Some(
+            TEST_PATTERN_DEVICE_ID.into(),
+        )));
+        roundtrip_client(ClientMessage::SetAudioConfig {
+            input: Some("GameLink U3 Audio".into()),
+            output: None,
+            passthrough: true,
+            gain: 1.25,
+            muted: false,
+        });
+        roundtrip_client(ClientMessage::SetProjector {
+            enabled: true,
+            monitor_index: 1,
+            topmost: true,
+            confine_cursor_to_primary: false,
+        });
+        roundtrip_client(ClientMessage::SetCleanFeedBypass(true));
+        roundtrip_client(ClientMessage::UpsertOverlay(OverlaySpec {
+            id,
+            name: "Title".into(),
+            kind: OverlayKind::Text {
+                content: "سلام - Live Studio".into(),
+                font_size: 36.0,
+                text_color: [255, 255, 255, 255],
+                bg_color: [10, 12, 18, 200],
+                padding: 12.0,
+            },
+            transform: OverlayTransform::default(),
+        }));
+        roundtrip_client(ClientMessage::RemoveOverlay(id));
+        roundtrip_client(ClientMessage::UploadImage {
+            overlay_id: id,
+            png_or_jpeg: vec![1, 2, 3, 4],
+        });
+        roundtrip_client(ClientMessage::PushLiveFrame {
+            overlay_id: id,
+            width: 640,
+            height: 360,
+            jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        });
+        roundtrip_client(ClientMessage::StartLocalWindowCapture {
+            overlay_id: id,
+            hwnd: 4242,
+        });
+        roundtrip_client(ClientMessage::RefreshDevices);
+        roundtrip_client(ClientMessage::Ping(999));
+    }
+
+    #[test]
+    fn server_messages_roundtrip() {
+        roundtrip_server(ServerMessage::AuthResult {
+            ok: true,
+            error: None,
+        });
+        roundtrip_server(ServerMessage::StateSnapshot(NodeStateSnapshot {
+            video_devices: vec![CaptureDeviceInfo {
+                id: TEST_PATTERN_DEVICE_ID.into(),
+                name: "Test Pattern (1080p60)".into(),
+                is_synthetic: true,
+            }],
+            active_video_device: TEST_PATTERN_DEVICE_ID.into(),
+            audio_gain: 1.0,
+            ..Default::default()
+        }));
+        roundtrip_server(ServerMessage::PreviewFrame {
+            width: 960,
+            height: 540,
+            timestamp_ms: 123456,
+            jpeg_bytes: vec![9, 8, 7, 6],
+        });
+        roundtrip_server(ServerMessage::Pong(999));
+    }
+
+    #[test]
+    fn transform_clamps_bounds() {
+        let t = OverlayTransform {
+            x: -5.0,
+            y: 5.0,
+            width: 0.0,
+            height: 99.0,
+            crop: [-1.0, 0.9, 0.25, 0.5],
+            opacity: 2.0,
+            z_index: 5,
+            visible: true,
+            show_on_projector: true,
+        }
+        .clamped();
+        assert_eq!(t.x, -0.5);
+        assert_eq!(t.y, 0.98);
+        assert_eq!(t.width, 0.02);
+        assert_eq!(t.height, 1.5);
+        assert_eq!(t.crop, [0.0, 0.49, 0.25, 0.49]);
+        assert_eq!(t.opacity, 1.0);
+    }
+
+    #[tokio::test]
+    async fn async_frame_io_roundtrip() {
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let msg = ServerMessage::Pong(42);
+        write_frame(&mut tx, &msg).await.unwrap();
+        let got: ServerMessage = read_frame(&mut rx).await.unwrap();
+        assert_eq!(msg, got);
+    }
+}
