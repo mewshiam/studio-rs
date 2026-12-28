@@ -23,11 +23,14 @@ pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x76, 0x76, 0x7E);
 pub const ACCENT: Color32 = Color32::from_rgb(0x4C, 0x8D, 0xFF);
 pub const PRIMARY_FILL: Color32 = Color32::from_rgb(0xED, 0xED, 0xED);
 pub const PRIMARY_HOVER: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+pub const PRIMARY_ACTIVE: Color32 = Color32::from_rgb(0xD8, 0xDC, 0xE2);
 pub const PRIMARY_INK: Color32 = Color32::from_rgb(0x0F, 0x0F, 0x10);
 
 pub const LIVE_GREEN: Color32 = Color32::from_rgb(0x4C, 0xC3, 0x8A);
 pub const WARN_AMBER: Color32 = Color32::from_rgb(0xE5, 0xA9, 0x3B);
 pub const ALERT_RED: Color32 = Color32::from_rgb(0xE5, 0x48, 0x4D);
+pub const ALERT_RED_HOVER: Color32 = Color32::from_rgb(0xF0, 0x5A, 0x5F);
+pub const ALERT_RED_ACTIVE: Color32 = Color32::from_rgb(0xC9, 0x3B, 0x40);
 
 pub const RADIUS_KEYCAP: u8 = 4;
 pub const RADIUS_CONTROL: u8 = 6;
@@ -39,11 +42,12 @@ pub fn apply_studio_theme(ctx: &Context) {
     install_system_fonts(ctx);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.window_margin = Margin::same(12);
     style.spacing.menu_margin = Margin::same(8);
-    style.spacing.interact_size = egui::vec2(40.0, 28.0);
+    style.spacing.interact_size = egui::vec2(32.0, 22.0);
+    style.spacing.slider_width = 104.0;
     style.spacing.combo_height = 240.0;
     style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.floating = true;
@@ -51,7 +55,7 @@ pub fn apply_studio_theme(ctx: &Context) {
     style.text_styles = [
         (TextStyle::Heading, FontId::proportional(16.0)),
         (TextStyle::Body, FontId::proportional(13.0)),
-        (TextStyle::Button, FontId::proportional(13.0)),
+        (TextStyle::Button, FontId::proportional(12.5)),
         (TextStyle::Small, FontId::proportional(11.5)),
         (TextStyle::Monospace, FontId::monospace(12.0)),
     ]
@@ -160,11 +164,25 @@ fn install_system_fonts(ctx: &Context) {
 pub fn top_bar_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(BG_CHROME)
-        .inner_margin(Margin::symmetric(16, 8))
+        .inner_margin(Margin::symmetric(14, 6))
         .stroke(Stroke::NONE)
 }
 
 pub fn sidebar_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_SIDEBAR)
+        .inner_margin(Margin::same(12))
+        .stroke(Stroke::NONE)
+}
+
+pub fn left_sidebar_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_SIDEBAR)
+        .inner_margin(Margin::same(12))
+        .stroke(Stroke::NONE)
+}
+
+pub fn right_sidebar_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(BG_SIDEBAR)
         .inner_margin(Margin::same(12))
@@ -176,4 +194,54 @@ pub fn monitor_frame() -> egui::Frame {
         .fill(BG_MONITOR)
         .inner_margin(Margin::same(16))
         .stroke(Stroke::NONE)
+}
+
+/// Paints a crisp 1px horizontal bottom hairline across a panel rect on the Middle layer
+/// (above panel backgrounds, below menus and tooltips).
+pub fn paint_bottom_hairline(ctx: &egui::Context, rect: egui::Rect) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::new("studio_chrome_hairlines"),
+    ));
+    let y = rect.bottom() - 0.5;
+    painter.line_segment(
+        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+        Stroke::new(1.0_f32, HAIRLINE),
+    );
+}
+
+/// Paints a crisp 1px vertical right hairline along a left sidebar rect.
+pub fn paint_right_hairline(ctx: &egui::Context, rect: egui::Rect) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::new("studio_chrome_hairlines"),
+    ));
+    let x = rect.right() - 0.5;
+    painter.line_segment(
+        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+        Stroke::new(1.0_f32, HAIRLINE),
+    );
+}
+
+/// Paints a crisp 1px vertical left hairline along a right sidebar rect.
+pub fn paint_left_hairline(ctx: &egui::Context, rect: egui::Rect) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::new("studio_chrome_hairlines"),
+    ));
+    let x = rect.left() + 0.5;
+    painter.line_segment(
+        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+        Stroke::new(1.0_f32, HAIRLINE),
+    );
+}
+
+/// Compact 16px vertical hairline divider for horizontal toolbars.
+pub fn bar_divider(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(5.0, 18.0), egui::Sense::hover());
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [egui::pos2(x, rect.top() + 1.0), egui::pos2(x, rect.bottom() - 1.0)],
+        Stroke::new(1.0_f32, HAIRLINE_STRONG),
+    );
 }

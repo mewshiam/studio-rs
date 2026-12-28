@@ -21,18 +21,20 @@ use protocol::{
 };
 use studio_ui::canvas::{draw_program_monitor, ActiveDrag, MonitorTelemetryBar};
 use studio_ui::theme::{
-    apply_studio_theme, monitor_frame, sidebar_frame, top_bar_frame, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    apply_studio_theme, bar_divider, left_sidebar_frame, monitor_frame, paint_bottom_hairline,
+    paint_left_hairline, paint_right_hairline, right_sidebar_frame, top_bar_frame, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use studio_ui::widgets::{
-    bypass_button, layer_row, overlay_inspector, overlay_kind_tag, primary_button,
-    secondary_button, section_card, tally_badge, vu_meter, LayerRowAction, TallyState,
+    bypass_button, equal_action_row, layer_row, overlay_inspector, overlay_kind_tag,
+    primary_button, secondary_button, secondary_button_full, section_card, tally_badge, vu_meter,
+    LayerRowAction, TallyState,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
 use win_projector::{apply_projector_styles, confine_cursor, detect_local_ips, set_keep_awake};
 use winit::application::ApplicationHandler;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
@@ -848,6 +850,10 @@ impl StudioApp {
         let Some(cwin) = self.control_win.take() else {
             return;
         };
+        if cwin.config.width == 0 || cwin.config.height == 0 {
+            self.control_win = Some(cwin);
+            return;
+        }
         let (Some(mut egui_state), Some(mut egui_renderer)) =
             (self.egui_state.take(), self.egui_renderer.take())
         else {
@@ -910,16 +916,16 @@ impl StudioApp {
             let cap_tel = self.video_capture.telemetry();
 
             // Top Chrome Bar (48px, Graphite #141415)
-            egui::TopBottomPanel::top("top_bar")
+            let top_resp = egui::TopBottomPanel::top("top_bar")
                 .exact_height(48.0)
                 .frame(top_bar_frame())
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
                         ui.label(
                             egui::RichText::new("Studio Node")
                                 .color(TEXT_PRIMARY)
-                                .size(15.5)
+                                .size(15.0)
                                 .strong(),
                         );
 
@@ -941,7 +947,7 @@ impl StudioApp {
                                     need_state_push = true;
                                 }
 
-                                ui.separator();
+                                bar_divider(ui);
 
                                 let ops = self.server.connected_operators();
                                 let op_state = if ops > 0 {
@@ -950,9 +956,9 @@ impl StudioApp {
                                     TallyState::Offline
                                 };
                                 let op_label = if ops == 1 {
-                                    "1 operator".to_string()
+                                    "1 op".to_string()
                                 } else {
-                                    format!("{ops} operators")
+                                    format!("{ops} ops")
                                 };
                                 tally_badge(ui, op_state, &op_label);
 
@@ -981,12 +987,13 @@ impl StudioApp {
                         );
                     });
                 });
+            paint_bottom_hairline(ctx, top_resp.response.rect);
 
-            // Left Sidebar: Overlays & Inspector (280px)
-            egui::SidePanel::left("overlays_panel")
+            // Left Sidebar: Overlays & Inspector (284px)
+            let left_resp = egui::SidePanel::left("overlays_panel")
                 .exact_width(284.0)
                 .resizable(false)
-                .frame(sidebar_frame())
+                .frame(left_sidebar_frame())
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         let overlay_count = self.overlays.len();
@@ -1001,23 +1008,18 @@ impl StudioApp {
                                 );
                             },
                             |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if secondary_button(ui, "+ Text").clicked() {
-                                        need_add_text = true;
-                                    }
-                                    if secondary_button(ui, "+ Paste").clicked() {
-                                        need_paste_img = true;
-                                    }
-                                    if secondary_button(ui, "+ File").clicked() {
-                                        need_load_img = true;
-                                    }
-                                });
+                                match equal_action_row(ui, &["+ Text", "+ Paste", "+ File"]) {
+                                    Some(0) => need_add_text = true,
+                                    Some(1) => need_paste_img = true,
+                                    Some(2) => need_load_img = true,
+                                    _ => {}
+                                }
 
                                 ui.add_space(4.0);
                                 egui::ComboBox::from_id_salt("local_win_add")
                                     .selected_text("Add local window...")
-                                    .width(ui.available_width())
+                                    .truncate()
+                                    .width((ui.available_width() - 2.0).max(120.0))
                                     .show_ui(ui, |ui| {
                                         for win in &self.local_windows {
                                             let label = truncate_label(&win.title, 34);
@@ -1122,11 +1124,13 @@ impl StudioApp {
                     });
                 });
 
+            paint_right_hairline(ctx, left_resp.response.rect);
+
             // Right Sidebar: Video Input, Audio Mixer, Display 2 Projector (284px)
-            egui::SidePanel::right("io_panel")
+            let right_resp = egui::SidePanel::right("io_panel")
                 .exact_width(284.0)
                 .resizable(false)
-                .frame(sidebar_frame())
+                .frame(right_sidebar_frame())
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         section_card(
@@ -1147,7 +1151,8 @@ impl StudioApp {
                                     .unwrap_or("Select device...");
                                 egui::ComboBox::from_id_salt("video_dev")
                                     .selected_text(active_vid_name)
-                                    .width(ui.available_width())
+                                    .truncate()
+                                    .width((ui.available_width() - 2.0).max(120.0))
                                     .show_ui(ui, |ui| {
                                         for d in &self.video_devices {
                                             if ui
@@ -1186,7 +1191,8 @@ impl StudioApp {
                                 ui.label(egui::RichText::new("Input").color(TEXT_MUTED).size(11.5));
                                 egui::ComboBox::from_id_salt("audio_in")
                                     .selected_text(in_sel.as_deref().unwrap_or("None"))
-                                    .width(ui.available_width())
+                                    .truncate()
+                                    .width((ui.available_width() - 2.0).max(120.0))
                                     .show_ui(ui, |ui| {
                                         if ui.selectable_label(in_sel.is_none(), "None").clicked() {
                                             in_sel = None;
@@ -1209,7 +1215,8 @@ impl StudioApp {
                                 ui.label(egui::RichText::new("Output").color(TEXT_MUTED).size(11.5));
                                 egui::ComboBox::from_id_salt("audio_out")
                                     .selected_text(out_sel.as_deref().unwrap_or("System default"))
-                                    .width(ui.available_width())
+                                    .truncate()
+                                    .width((ui.available_width() - 2.0).max(120.0))
                                     .show_ui(ui, |ui| {
                                         if ui
                                             .selectable_label(out_sel.is_none(), "System default")
@@ -1283,7 +1290,8 @@ impl StudioApp {
                                     .unwrap_or("No monitor");
                                 egui::ComboBox::from_id_salt("projector_mon")
                                     .selected_text(mon_label)
-                                    .width(ui.available_width())
+                                    .truncate()
+                                    .width((ui.available_width() - 2.0).max(120.0))
                                     .show_ui(ui, |ui| {
                                         for m in &self.monitors {
                                             if ui
@@ -1324,26 +1332,7 @@ impl StudioApp {
                                     "Open clean projector"
                                 };
                                 if self.projector_enabled {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(btn_label)
-                                                    .color(TEXT_PRIMARY)
-                                                    .size(12.5)
-                                                    .strong(),
-                                            )
-                                            .fill(studio_ui::theme::BG_RAISED)
-                                            .stroke(egui::Stroke::new(
-                                                1.0_f32,
-                                                studio_ui::theme::HAIRLINE_STRONG,
-                                            ))
-                                            .corner_radius(egui::CornerRadius::same(
-                                                studio_ui::theme::RADIUS_CONTROL,
-                                            ))
-                                            .min_size(egui::vec2(full_w, 32.0)),
-                                        )
-                                        .clicked()
-                                    {
+                                    if secondary_button_full(ui, btn_label, full_w).clicked() {
                                         self.projector_enabled = false;
                                         need_projector_sync = true;
                                         need_state_push = true;
@@ -1365,6 +1354,8 @@ impl StudioApp {
                     });
                 });
 
+            paint_left_hairline(ctx, right_resp.response.rect);
+
             // Central Calibrated Program Monitor (#0B0B0C)
             egui::CentralPanel::default()
                 .frame(monitor_frame())
@@ -1372,7 +1363,7 @@ impl StudioApp {
                     let telemetry = MonitorTelemetryBar {
                         format_label: &cap_tel.pixel_format,
                         resolution_label: format!("{}×{}", cap_tel.width, cap_tel.height),
-                        fps_label: format!("{:.0} cap / {:.0} render fps", cap_tel.fps, self.render_fps),
+                        fps_label: format!("{:.0}/{:.0} fps", cap_tel.fps, self.render_fps),
                         latency_label: format!("{:.1} ms", self.frame_latency_ms),
                         clean_feed_bypass: self.clean_feed_bypass,
                     };
@@ -1476,8 +1467,9 @@ impl ApplicationHandler for StudioApp {
         self.refresh_monitors(event_loop);
 
         let attrs = Window::default_attributes()
-            .with_title("Studio Node — Control (Display 1)")
-            .with_inner_size(PhysicalSize::new(1360, 820));
+            .with_title("Studio Node")
+            .with_inner_size(LogicalSize::new(1360.0, 820.0))
+            .with_min_inner_size(LogicalSize::new(1024.0, 640.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("create control window"));
         let surface = self
             .instance
@@ -1599,8 +1591,12 @@ impl ApplicationHandler for StudioApp {
                             cwin.config.width = new_size.width;
                             cwin.config.height = new_size.height;
                             cwin.surface.configure(device, &cwin.config);
+                            cwin.window.request_redraw();
                         }
                     }
+                }
+                WindowEvent::RedrawRequested => {
+                    self.render_tick(event_loop);
                 }
                 _ => {}
             }

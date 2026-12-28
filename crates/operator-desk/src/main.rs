@@ -14,12 +14,14 @@ use protocol::{
 use serde::{Deserialize, Serialize};
 use studio_ui::canvas::{draw_program_monitor, ActiveDrag, MonitorTelemetryBar};
 use studio_ui::theme::{
-    apply_studio_theme, monitor_frame, sidebar_frame, top_bar_frame, BG_RAISED, HAIRLINE_STRONG,
-    RADIUS_CONTROL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    apply_studio_theme, bar_divider, left_sidebar_frame, monitor_frame, paint_bottom_hairline,
+    paint_left_hairline, paint_right_hairline, right_sidebar_frame, top_bar_frame, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use studio_ui::widgets::{
-    bypass_button, layer_row, overlay_inspector, overlay_kind_tag, primary_button,
-    secondary_button, section_card, tally_badge, vu_meter, LayerRowAction, TallyState,
+    bypass_button, equal_action_row, layer_row, overlay_inspector, overlay_kind_tag,
+    primary_button, secondary_button, secondary_button_full, section_card, tally_badge, vu_meter,
+    LayerRowAction, TallyState,
 };
 use uuid::Uuid;
 
@@ -426,28 +428,28 @@ impl eframe::App for OperatorApp {
         }
 
         // Top Chrome Bar (48px, Graphite #141415)
-        egui::TopBottomPanel::top("op_top_bar")
+        let top_resp = egui::TopBottomPanel::top("op_top_bar")
             .exact_height(48.0)
             .frame(top_bar_frame())
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(
                         egui::RichText::new("Operator Desk")
                             .color(TEXT_PRIMARY)
-                            .size(15.5)
+                            .size(15.0)
                             .strong(),
                     );
 
-                    ui.separator();
+                    bar_divider(ui);
 
                     ui.label(egui::RichText::new("Node").color(TEXT_MUTED).size(12.0));
-                    ui.add(egui::TextEdit::singleline(&mut self.server_addr).desired_width(136.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.server_addr).desired_width(124.0));
                     ui.label(egui::RichText::new("Token").color(TEXT_MUTED).size(12.0));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.token)
                             .password(true)
-                            .desired_width(112.0),
+                            .desired_width(96.0),
                     );
 
                     if self.client.is_some() {
@@ -470,13 +472,13 @@ impl eframe::App for OperatorApp {
                         let (state, text) = match &conn_status {
                             ConnectionStatus::Connected => (
                                 TallyState::Live,
-                                format!("Connected · {rtt:.0} ms · {:.0} fps", self.preview_fps),
+                                format!("{rtt:.0} ms · {:.0} fps", self.preview_fps),
                             ),
                             ConnectionStatus::Connecting => {
                                 (TallyState::Standby, "Connecting".into())
                             }
                             ConnectionStatus::AuthFailed(e) => {
-                                (TallyState::Alert, format!("Auth failed: {e}"))
+                                (TallyState::Alert, format!("Auth: {e}"))
                             }
                             ConnectionStatus::Disconnected => {
                                 (TallyState::Offline, "Offline".into())
@@ -486,12 +488,13 @@ impl eframe::App for OperatorApp {
                     });
                 });
             });
+        paint_bottom_hairline(ctx, top_resp.response.rect);
 
         // Left Sidebar: Overlays, Live Window Share & Inspector
-        egui::SidePanel::left("op_overlays")
+        let left_resp = egui::SidePanel::left("op_overlays")
             .exact_width(288.0)
             .resizable(false)
-            .frame(sidebar_frame())
+            .frame(left_sidebar_frame())
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut remove_id = None;
@@ -509,18 +512,12 @@ impl eframe::App for OperatorApp {
                             );
                         },
                         |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if secondary_button(ui, "+ Text").clicked() {
-                                    self.add_text_overlay();
-                                }
-                                if secondary_button(ui, "+ Paste").clicked() {
-                                    self.paste_clipboard_image();
-                                }
-                                if secondary_button(ui, "+ File").clicked() {
-                                    self.load_image_file();
-                                }
-                            });
+                            match equal_action_row(ui, &["+ Text", "+ Paste", "+ File"]) {
+                                Some(0) => self.add_text_overlay(),
+                                Some(1) => self.paste_clipboard_image(),
+                                Some(2) => self.load_image_file(),
+                                _ => {}
+                            }
 
                             ui.add_space(6.0);
                             if self.local_overlays_draft.is_empty() {
@@ -578,7 +575,8 @@ impl eframe::App for OperatorApp {
                             );
                             egui::ComboBox::from_id_salt("s3_win_share")
                                 .selected_text("Pick local window...")
-                                .width(ui.available_width())
+                                .truncate()
+                                .width((ui.available_width() - 2.0).max(120.0))
                                 .show_ui(ui, |ui| {
                                     let wins = self.local_windows.clone();
                                     for w in &wins {
@@ -599,7 +597,8 @@ impl eframe::App for OperatorApp {
                             );
                             egui::ComboBox::from_id_salt("s2_win_cap")
                                 .selected_text("Pick System 2 window...")
-                                .width(ui.available_width())
+                                .truncate()
+                                .width((ui.available_width() - 2.0).max(120.0))
                                 .show_ui(ui, |ui| {
                                     let wins = self.remote_state.local_windows.clone();
                                     for w in &wins {
@@ -684,11 +683,13 @@ impl eframe::App for OperatorApp {
                 });
             });
 
+        paint_right_hairline(ctx, left_resp.response.rect);
+
         // Right Sidebar: Remote Node Hardware Controls
-        egui::SidePanel::right("op_remote_io")
+        let right_resp = egui::SidePanel::right("op_remote_io")
             .exact_width(276.0)
             .resizable(false)
-            .frame(sidebar_frame())
+            .frame(right_sidebar_frame())
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     section_card(
@@ -710,7 +711,8 @@ impl eframe::App for OperatorApp {
                                 .unwrap_or("No signal");
                             egui::ComboBox::from_id_salt("r_vid")
                                 .selected_text(cur_vid_name)
-                                .width(ui.available_width())
+                                .truncate()
+                                .width((ui.available_width() - 2.0).max(120.0))
                                 .show_ui(ui, |ui| {
                                     for d in &self.remote_state.video_devices {
                                         if ui.selectable_label(&d.id == cur_vid, &d.name).clicked()
@@ -748,7 +750,8 @@ impl eframe::App for OperatorApp {
                             ui.label(egui::RichText::new("Input").color(TEXT_MUTED).size(11.5));
                             egui::ComboBox::from_id_salt("r_audio_in")
                                 .selected_text(a_in.as_deref().unwrap_or("None"))
-                                .width(ui.available_width())
+                                .truncate()
+                                .width((ui.available_width() - 2.0).max(120.0))
                                 .show_ui(ui, |ui| {
                                     if ui.selectable_label(a_in.is_none(), "None").clicked() {
                                         a_in = None;
@@ -771,7 +774,8 @@ impl eframe::App for OperatorApp {
                             ui.label(egui::RichText::new("Output").color(TEXT_MUTED).size(11.5));
                             egui::ComboBox::from_id_salt("r_audio_out")
                                 .selected_text(a_out.as_deref().unwrap_or("System default"))
-                                .width(ui.available_width())
+                                .truncate()
+                                .width((ui.available_width() - 2.0).max(120.0))
                                 .show_ui(ui, |ui| {
                                     if ui
                                         .selectable_label(a_out.is_none(), "System default")
@@ -856,7 +860,8 @@ impl eframe::App for OperatorApp {
                                 .unwrap_or("No monitor");
                             egui::ComboBox::from_id_salt("r_mon")
                                 .selected_text(mon_name)
-                                .width(ui.available_width())
+                                .truncate()
+                                .width((ui.available_width() - 2.0).max(120.0))
                                 .show_ui(ui, |ui| {
                                     for m in &self.remote_state.monitors {
                                         if ui
@@ -880,21 +885,7 @@ impl eframe::App for OperatorApp {
                             ui.add_space(6.0);
                             let full_w = ui.available_width();
                             if proj_on {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Close projector")
-                                                .color(TEXT_PRIMARY)
-                                                .size(12.5)
-                                                .strong(),
-                                        )
-                                        .fill(BG_RAISED)
-                                        .stroke(egui::Stroke::new(1.0_f32, HAIRLINE_STRONG))
-                                        .corner_radius(egui::CornerRadius::same(RADIUS_CONTROL))
-                                        .min_size(egui::vec2(full_w, 32.0)),
-                                    )
-                                    .clicked()
-                                {
+                                if secondary_button_full(ui, "Close projector", full_w).clicked() {
                                     proj_on = false;
                                     proj_dirty = true;
                                 }
@@ -925,6 +916,8 @@ impl eframe::App for OperatorApp {
                 });
             });
 
+        paint_left_hairline(ctx, right_resp.response.rect);
+
         // Center Calibrated Program Monitor (#0B0B0C)
         egui::CentralPanel::default()
             .frame(monitor_frame())
@@ -941,7 +934,7 @@ impl eframe::App for OperatorApp {
                     } else {
                         "—".into()
                     },
-                    fps_label: format!("{:.0} cap / {:.0} preview fps", tel.capture_fps, self.preview_fps),
+                    fps_label: format!("{:.0}/{:.0} fps", tel.capture_fps, self.preview_fps),
                     latency_label: format!("{rtt:.0} ms RTT"),
                     clean_feed_bypass: self.remote_state.clean_feed_bypass,
                 };
@@ -1010,8 +1003,9 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Operator Desk — Remote Control")
-            .with_inner_size([1360.0, 820.0]),
+            .with_title("Operator Desk")
+            .with_inner_size([1360.0, 820.0])
+            .with_min_inner_size([1024.0, 640.0]),
         ..Default::default()
     };
 
