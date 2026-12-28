@@ -5,12 +5,13 @@ members = [
     "crates/capture-win",
     "crates/compositor",
     "crates/net-transport",
+    "crates/studio-ui",
     "crates/studio-node",
     "crates/operator-desk",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["studio-rs"]
@@ -20,6 +21,7 @@ protocol = { path = "crates/protocol" }
 capture-win = { path = "crates/capture-win" }
 compositor = { path = "crates/compositor" }
 net-transport = { path = "crates/net-transport" }
+studio-ui = { path = "crates/studio-ui" }
 
 egui = "0.31"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }

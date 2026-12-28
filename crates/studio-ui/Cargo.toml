@@ -1,0 +1,8 @@
+[package]
+name = "studio-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+egui.workspace = true
+protocol.workspace = true

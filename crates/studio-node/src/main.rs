@@ -19,6 +19,15 @@ use protocol::{
     OverlayKind, OverlaySpec, OverlayTransform, TelemetrySnapshot, WindowInfo, WindowOrigin,
     TEST_PATTERN_DEVICE_ID,
 };
+use studio_ui::canvas::{draw_program_monitor, ActiveDrag, MonitorTelemetryBar};
+use studio_ui::theme::{
+    apply_studio_theme, monitor_frame, sidebar_frame, top_bar_frame, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
+};
+use studio_ui::widgets::{
+    bypass_button, layer_row, overlay_inspector, overlay_kind_tag, primary_button,
+    secondary_button, section_card, tally_badge, vu_meter, LayerRowAction, TallyState,
+};
 use tracing::{info, warn};
 use uuid::Uuid;
 use win_projector::{apply_projector_styles, confine_cursor, detect_local_ips, set_keep_awake};
@@ -60,19 +69,6 @@ struct PreviewJpegJob {
     width: u32,
     height: u32,
     rgb: Vec<u8>,
-}
-
-#[derive(Clone, Copy)]
-enum DragMode {
-    Move,
-    ResizeBottomRight,
-}
-
-struct ActiveDrag {
-    id: OverlayId,
-    mode: DragMode,
-    start_mouse: egui::Pos2,
-    start_transform: OverlayTransform,
 }
 
 struct StudioApp {
@@ -253,7 +249,7 @@ impl StudioApp {
         });
 
         let egui_ctx = egui::Context::default();
-        configure_egui_theme(&egui_ctx);
+        apply_studio_theme(&egui_ctx);
 
         Ok(Self {
             port: cfg.port,
@@ -885,469 +881,516 @@ impl StudioApp {
         let mut need_load_img = false;
 
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            // Global Ctrl+V clipboard image paste (when not typing inside a text box)
-            if !ctx.wants_keyboard_input()
-                && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V))
-            {
-                need_paste_img = true;
+            // Global keyboard shortcuts (when not typing inside a text field)
+            if !ctx.wants_keyboard_input() {
+                if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
+                    need_paste_img = true;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::B)) {
+                    self.clean_feed_bypass = !self.clean_feed_bypass;
+                    need_state_push = true;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::H)) {
+                    if let Some(sel_id) = self.selected_overlay {
+                        if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == sel_id) {
+                            ov.transform.visible = !ov.transform.visible;
+                            need_state_push = true;
+                        }
+                    }
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+                    if let Some(sel_id) = self.selected_overlay.take() {
+                        self.overlays.retain(|o| o.id != sel_id);
+                        self.local_window_targets.lock().unwrap().remove(&sel_id);
+                        need_state_push = true;
+                    }
+                }
             }
 
             let cap_tel = self.video_capture.telemetry();
 
-            // Top bar
-            egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.heading("STUDIO NODE");
-                    ui.separator();
-
-                    let status_color = if cap_tel.signal_locked {
-                        egui::Color32::from_rgb(48, 209, 118)
-                    } else {
-                        egui::Color32::from_rgb(240, 160, 50)
-                    };
-                    ui.colored_label(
-                        status_color,
-                        format!(
-                            "● {} {}x{} @ {:.0}fps | Render {:.0}fps | Lat {:.1}ms",
-                            cap_tel.pixel_format,
-                            cap_tel.width,
-                            cap_tel.height,
-                            cap_tel.fps,
-                            self.render_fps,
-                            self.frame_latency_ms
-                        ),
-                    );
-
-                    ui.separator();
-                    let bypass_btn = egui::Button::new(if self.clean_feed_bypass {
-                        "CLEAN FEED: ON (Overlays Hidden)"
-                    } else {
-                        "Clean Feed Bypass"
-                    })
-                    .fill(if self.clean_feed_bypass {
-                        egui::Color32::from_rgb(190, 55, 55)
-                    } else {
-                        egui::Color32::from_rgb(45, 52, 68)
-                    });
-                    if ui.add(bypass_btn).clicked() {
-                        self.clean_feed_bypass = !self.clean_feed_bypass;
-                        need_state_push = true;
-                    }
-
-                    ui.separator();
-                    let ops = self.server.connected_operators();
-                    let ip = self.local_ips.first().map(|s| s.as_str()).unwrap_or("127.0.0.1");
-                    ui.label(format!(
-                        "LAN {}:{} | Token: {} | Ops: {}",
-                        ip, self.port, self.token, ops
-                    ));
-                });
-            });
-
-            // Left panel: Overlays
-            egui::SidePanel::left("overlays_panel")
-                .default_width(290.0)
+            // Top Chrome Bar (48px, Graphite #141415)
+            egui::TopBottomPanel::top("top_bar")
+                .exact_height(48.0)
+                .frame(top_bar_frame())
                 .show(ctx, |ui| {
-                    ui.heading("Overlays");
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("+ Text").clicked() {
-                            need_add_text = true;
-                        }
-                        if ui.button("+ Paste Image").clicked() {
-                            need_paste_img = true;
-                        }
-                        if ui.button("+ Image File").clicked() {
-                            need_load_img = true;
-                        }
-                    });
-                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.label(
+                            egui::RichText::new("Studio Node")
+                                .color(TEXT_PRIMARY)
+                                .size(15.5)
+                                .strong(),
+                        );
 
-                    egui::ComboBox::from_label("Local Window")
-                        .selected_text("Add Window...")
-                        .width(170.0)
-                        .show_ui(ui, |ui| {
-                            for win in &self.local_windows {
-                                let label = truncate_label(&win.title, 36);
-                                if ui.selectable_label(false, label).clicked() {
-                                    let id = Uuid::new_v4();
-                                    let spec = OverlaySpec {
-                                        id,
-                                        name: truncate_label(&win.title, 28),
-                                        kind: OverlayKind::LiveWindow {
-                                            source_label: win.title.clone(),
-                                            origin: WindowOrigin::LocalNode,
-                                        },
-                                        transform: OverlayTransform {
-                                            x: 0.12,
-                                            y: 0.12,
-                                            width: 0.42,
-                                            height: 0.42,
-                                            z_index: (self.overlays.len() as i32 + 1) * 10,
-                                            ..Default::default()
-                                        },
-                                    };
-                                    self.overlays.push(spec);
-                                    self.local_window_targets
-                                        .lock()
-                                        .unwrap()
-                                        .insert(id, win.hwnd);
-                                    self.selected_overlay = Some(id);
+                        let (tally_state, tally_text) = if self.clean_feed_bypass {
+                            (TallyState::Alert, "Clean feed active")
+                        } else if cap_tel.signal_locked {
+                            (TallyState::Live, "Signal locked")
+                        } else {
+                            (TallyState::Standby, "Waiting for signal")
+                        };
+                        tally_badge(ui, tally_state, tally_text);
+
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if bypass_button(ui, self.clean_feed_bypass).clicked() {
+                                    self.clean_feed_bypass = !self.clean_feed_bypass;
                                     need_state_push = true;
                                 }
-                            }
-                        });
 
-                    ui.separator();
-                    let mut remove_id = None;
-                    egui::ScrollArea::vertical()
-                        .max_height(210.0)
-                        .show(ui, |ui| {
-                            for ov in &mut self.overlays {
-                                let selected = self.selected_overlay == Some(ov.id);
+                                ui.separator();
+
+                                let ops = self.server.connected_operators();
+                                let op_state = if ops > 0 {
+                                    TallyState::Live
+                                } else {
+                                    TallyState::Offline
+                                };
+                                let op_label = if ops == 1 {
+                                    "1 operator".to_string()
+                                } else {
+                                    format!("{ops} operators")
+                                };
+                                tally_badge(ui, op_state, &op_label);
+
+                                if secondary_button(ui, "Copy token")
+                                    .on_hover_text(format!("Token: {}", self.token))
+                                    .clicked()
+                                {
+                                    ctx.copy_text(self.token.clone());
+                                    self.status_banner = "Copied auth token to clipboard".into();
+                                }
+
+                                let ip = self
+                                    .local_ips
+                                    .first()
+                                    .map(|s| s.as_str())
+                                    .unwrap_or("127.0.0.1");
+                                let endpoint = format!("{ip}:{}", self.port);
+                                if secondary_button(ui, &endpoint)
+                                    .on_hover_text("Click to copy LAN server address")
+                                    .clicked()
+                                {
+                                    ctx.copy_text(endpoint.clone());
+                                    self.status_banner = format!("Copied {endpoint}");
+                                }
+                            },
+                        );
+                    });
+                });
+
+            // Left Sidebar: Overlays & Inspector (280px)
+            egui::SidePanel::left("overlays_panel")
+                .exact_width(284.0)
+                .resizable(false)
+                .frame(sidebar_frame())
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let overlay_count = self.overlays.len();
+                        section_card(
+                            ui,
+                            "Overlays",
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{overlay_count}"))
+                                        .font(egui::FontId::monospace(11.5))
+                                        .color(TEXT_MUTED),
+                                );
+                            },
+                            |ui| {
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .checkbox(&mut ov.transform.visible, "")
-                                        .on_hover_text("Show / Hide")
-                                        .changed()
-                                    {
-                                        need_state_push = true;
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if secondary_button(ui, "+ Text").clicked() {
+                                        need_add_text = true;
                                     }
-                                    if ui.selectable_label(selected, &ov.name).clicked() {
-                                        self.selected_overlay = Some(ov.id);
+                                    if secondary_button(ui, "+ Paste").clicked() {
+                                        need_paste_img = true;
                                     }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.small_button("✕").clicked() {
+                                    if secondary_button(ui, "+ File").clicked() {
+                                        need_load_img = true;
+                                    }
+                                });
+
+                                ui.add_space(4.0);
+                                egui::ComboBox::from_id_salt("local_win_add")
+                                    .selected_text("Add local window...")
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        for win in &self.local_windows {
+                                            let label = truncate_label(&win.title, 34);
+                                            if ui.selectable_label(false, label).clicked() {
+                                                let id = Uuid::new_v4();
+                                                let spec = OverlaySpec {
+                                                    id,
+                                                    name: truncate_label(&win.title, 26),
+                                                    kind: OverlayKind::LiveWindow {
+                                                        source_label: win.title.clone(),
+                                                        origin: WindowOrigin::LocalNode,
+                                                    },
+                                                    transform: OverlayTransform {
+                                                        x: 0.12,
+                                                        y: 0.12,
+                                                        width: 0.42,
+                                                        height: 0.42,
+                                                        z_index: (self.overlays.len() as i32 + 1)
+                                                            * 10,
+                                                        ..Default::default()
+                                                    },
+                                                };
+                                                self.overlays.push(spec);
+                                                self.local_window_targets
+                                                    .lock()
+                                                    .unwrap()
+                                                    .insert(id, win.hwnd);
+                                                self.selected_overlay = Some(id);
+                                                need_state_push = true;
+                                            }
+                                        }
+                                    });
+
+                                ui.add_space(6.0);
+                                if self.overlays.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "No active layers. Add text, paste an image, or pick a window.",
+                                        )
+                                        .color(TEXT_MUTED)
+                                        .size(12.0),
+                                    );
+                                } else {
+                                    let mut remove_id = None;
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    for ov in &mut self.overlays {
+                                        let selected = self.selected_overlay == Some(ov.id);
+                                        match layer_row(
+                                            ui,
+                                            &ov.name,
+                                            overlay_kind_tag(&ov.kind),
+                                            ov.transform.visible,
+                                            selected,
+                                        ) {
+                                            LayerRowAction::Select => {
+                                                self.selected_overlay = Some(ov.id);
+                                            }
+                                            LayerRowAction::ToggleVisible => {
+                                                ov.transform.visible = !ov.transform.visible;
+                                                need_state_push = true;
+                                            }
+                                            LayerRowAction::Delete => {
                                                 remove_id = Some(ov.id);
                                             }
-                                        },
-                                    );
-                                });
-                            }
-                        });
+                                            LayerRowAction::None => {}
+                                        }
+                                    }
+                                    if let Some(id) = remove_id {
+                                        self.overlays.retain(|o| o.id != id);
+                                        self.local_window_targets.lock().unwrap().remove(&id);
+                                        if self.selected_overlay == Some(id) {
+                                            self.selected_overlay = None;
+                                        }
+                                        need_state_push = true;
+                                    }
+                                }
+                            },
+                        );
 
-                    if let Some(id) = remove_id {
-                        self.overlays.retain(|o| o.id != id);
-                        self.local_window_targets.lock().unwrap().remove(&id);
-                        if self.selected_overlay == Some(id) {
-                            self.selected_overlay = None;
+                        if let Some(sel_id) = self.selected_overlay {
+                            if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == sel_id) {
+                                ui.add_space(10.0);
+                                let z = ov.transform.z_index;
+                                section_card(
+                                    ui,
+                                    "Inspector",
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("Z {z}"))
+                                                .font(egui::FontId::monospace(11.0))
+                                                .color(TEXT_MUTED),
+                                        );
+                                    },
+                                    |ui| {
+                                        if overlay_inspector(ui, ov) {
+                                            need_state_push = true;
+                                        }
+                                    },
+                                );
+                            }
                         }
-                        need_state_push = true;
-                    }
-
-                    // Selected overlay inspector
-                    if let Some(sel_id) = self.selected_overlay {
-                        if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == sel_id) {
-                            ui.separator();
-                            ui.strong("Inspector");
-                            if ui.text_edit_singleline(&mut ov.name).changed() {
-                                need_state_push = true;
-                            }
-                            if let OverlayKind::Text {
-                                content,
-                                font_size,
-                                text_color,
-                                bg_color,
-                                padding,
-                            } = &mut ov.kind
-                            {
-                                ui.label("Text (English / فارسی):");
-                                if ui.text_edit_multiline(content).changed() {
-                                    need_state_push = true;
-                                }
-                                if ui
-                                    .add(egui::Slider::new(font_size, 12.0..=120.0).text("Font"))
-                                    .changed()
-                                {
-                                    need_state_push = true;
-                                }
-                                if ui
-                                    .add(egui::Slider::new(padding, 0.0..=48.0).text("Padding"))
-                                    .changed()
-                                {
-                                    need_state_push = true;
-                                }
-                                ui.horizontal(|ui| {
-                                    ui.label("Text");
-                                    if ui
-                                        .color_edit_button_srgba_unmultiplied(text_color)
-                                        .changed()
-                                    {
-                                        need_state_push = true;
-                                    }
-                                    ui.label("BG");
-                                    if ui
-                                        .color_edit_button_srgba_unmultiplied(bg_color)
-                                        .changed()
-                                    {
-                                        need_state_push = true;
-                                    }
-                                });
-                            }
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut ov.transform.opacity, 0.0..=1.0)
-                                        .text("Opacity"),
-                                )
-                                .changed()
-                            {
-                                need_state_push = true;
-                            }
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .checkbox(
-                                        &mut ov.transform.show_on_projector,
-                                        "On Display 2",
-                                    )
-                                    .changed()
-                                {
-                                    need_state_push = true;
-                                }
-                                if ui.small_button("Z+").clicked() {
-                                    ov.transform.z_index += 10;
-                                    need_state_push = true;
-                                }
-                                if ui.small_button("Z-").clicked() {
-                                    ov.transform.z_index -= 10;
-                                    need_state_push = true;
-                                }
-                            });
-                            ui.collapsing("Crop", |ui| {
-                                for (idx, label) in
-                                    ["Left", "Top", "Right", "Bottom"].iter().enumerate()
-                                {
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut ov.transform.crop[idx],
-                                                0.0..=0.45,
-                                            )
-                                            .text(*label),
-                                        )
-                                        .changed()
-                                    {
-                                        need_state_push = true;
-                                    }
-                                }
-                            });
-                        }
-                    }
+                    });
                 });
 
-            // Right panel: Inputs, Audio & Projector Output
+            // Right Sidebar: Video Input, Audio Mixer, Display 2 Projector (284px)
             egui::SidePanel::right("io_panel")
-                .default_width(290.0)
+                .exact_width(284.0)
+                .resizable(false)
+                .frame(sidebar_frame())
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.heading("Devices & Output");
-                        if ui.button("Refresh").clicked() {
-                            need_refresh = true;
-                        }
-                    });
-                    ui.separator();
-
-                    ui.strong("Video Capture");
-                    let active_vid = self.video_capture.active_device();
-                    let active_vid_name = self
-                        .video_devices
-                        .iter()
-                        .find(|d| d.id == active_vid)
-                        .map(|d| d.name.as_str())
-                        .unwrap_or("Select...");
-                    egui::ComboBox::from_id_salt("video_dev")
-                        .selected_text(active_vid_name)
-                        .width(260.0)
-                        .show_ui(ui, |ui| {
-                            for d in &self.video_devices {
-                                if ui
-                                    .selectable_label(d.id == active_vid, &d.name)
-                                    .clicked()
-                                {
-                                    self.video_capture.select_device(d.id.clone());
-                                    need_state_push = true;
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        section_card(
+                            ui,
+                            "Video input",
+                            |ui| {
+                                if secondary_button(ui, "Refresh").clicked() {
+                                    need_refresh = true;
                                 }
-                            }
-                        });
+                            },
+                            |ui| {
+                                let active_vid = self.video_capture.active_device();
+                                let active_vid_name = self
+                                    .video_devices
+                                    .iter()
+                                    .find(|d| d.id == active_vid)
+                                    .map(|d| d.name.as_str())
+                                    .unwrap_or("Select device...");
+                                egui::ComboBox::from_id_salt("video_dev")
+                                    .selected_text(active_vid_name)
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        for d in &self.video_devices {
+                                            if ui
+                                                .selectable_label(d.id == active_vid, &d.name)
+                                                .clicked()
+                                            {
+                                                self.video_capture.select_device(d.id.clone());
+                                                need_state_push = true;
+                                            }
+                                        }
+                                    });
+                            },
+                        );
 
-                    ui.add_space(10.0);
-                    ui.strong("Audio Mixer");
-                    let mut in_sel = self.audio_engine.active_input();
-                    let mut out_sel = self.audio_engine.active_output();
-                    let mut passthrough = self.audio_engine.passthrough();
-                    let mut gain = self.audio_engine.gain();
-                    let mut muted = self.audio_engine.muted();
-                    let mut audio_changed = false;
+                        ui.add_space(10.0);
 
-                    egui::ComboBox::from_label("In")
-                        .selected_text(in_sel.as_deref().unwrap_or("None"))
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(in_sel.is_none(), "None").clicked() {
-                                in_sel = None;
-                                audio_changed = true;
-                            }
-                            for d in &self.audio_inputs {
-                                if ui
-                                    .selectable_label(in_sel.as_deref() == Some(&d.name), &d.name)
-                                    .clicked()
-                                {
-                                    in_sel = Some(d.name.clone());
+                        let mut in_sel = self.audio_engine.active_input();
+                        let mut out_sel = self.audio_engine.active_output();
+                        let mut passthrough = self.audio_engine.passthrough();
+                        let mut gain = self.audio_engine.gain();
+                        let mut muted = self.audio_engine.muted();
+                        let mut audio_changed = false;
+                        let peak = self.audio_engine.peak_level().clamp(0.0, 1.0);
+
+                        let mut mute_header = muted;
+                        let mut mute_header_changed = false;
+                        section_card(
+                            ui,
+                            "Audio mixer",
+                            |ui| {
+                                if ui.checkbox(&mut mute_header, "Mute").changed() {
+                                    mute_header_changed = true;
+                                }
+                            },
+                            |ui| {
+                                ui.label(egui::RichText::new("Input").color(TEXT_MUTED).size(11.5));
+                                egui::ComboBox::from_id_salt("audio_in")
+                                    .selected_text(in_sel.as_deref().unwrap_or("None"))
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(in_sel.is_none(), "None").clicked() {
+                                            in_sel = None;
+                                            audio_changed = true;
+                                        }
+                                        for d in &self.audio_inputs {
+                                            if ui
+                                                .selectable_label(
+                                                    in_sel.as_deref() == Some(&d.name),
+                                                    &d.name,
+                                                )
+                                                .clicked()
+                                            {
+                                                in_sel = Some(d.name.clone());
+                                                audio_changed = true;
+                                            }
+                                        }
+                                    });
+
+                                ui.label(egui::RichText::new("Output").color(TEXT_MUTED).size(11.5));
+                                egui::ComboBox::from_id_salt("audio_out")
+                                    .selected_text(out_sel.as_deref().unwrap_or("System default"))
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(out_sel.is_none(), "System default")
+                                            .clicked()
+                                        {
+                                            out_sel = None;
+                                            audio_changed = true;
+                                        }
+                                        for d in &self.audio_outputs {
+                                            if ui
+                                                .selectable_label(
+                                                    out_sel.as_deref() == Some(&d.name),
+                                                    &d.name,
+                                                )
+                                                .clicked()
+                                            {
+                                                out_sel = Some(d.name.clone());
+                                                audio_changed = true;
+                                            }
+                                        }
+                                    });
+
+                                if ui.checkbox(&mut passthrough, "Monitor passthrough").changed() {
                                     audio_changed = true;
                                 }
-                            }
-                        });
-
-                    egui::ComboBox::from_label("Out")
-                        .selected_text(out_sel.as_deref().unwrap_or("Default"))
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(out_sel.is_none(), "Default").clicked() {
-                                out_sel = None;
-                                audio_changed = true;
-                            }
-                            for d in &self.audio_outputs {
                                 if ui
-                                    .selectable_label(out_sel.as_deref() == Some(&d.name), &d.name)
-                                    .clicked()
-                                {
-                                    out_sel = Some(d.name.clone());
-                                    audio_changed = true;
-                                }
-                            }
-                        });
-
-                    if ui.checkbox(&mut passthrough, "Audio Passthrough").changed() {
-                        audio_changed = true;
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut muted, "Mute").changed() {
-                            audio_changed = true;
-                        }
-                        if ui
-                            .add(egui::Slider::new(&mut gain, 0.0..=2.0).text("Gain"))
-                            .changed()
-                        {
-                            audio_changed = true;
-                        }
-                    });
-                    let peak = self.audio_engine.peak_level().clamp(0.0, 1.0);
-                    ui.add(
-                        egui::ProgressBar::new(peak)
-                            .desired_height(10.0)
-                            .fill(if peak > 0.85 {
-                                egui::Color32::from_rgb(230, 70, 70)
-                            } else {
-                                egui::Color32::from_rgb(56, 200, 120)
-                            }),
-                    );
-                    if audio_changed {
-                        self.audio_engine
-                            .configure(in_sel, out_sel, passthrough, gain, muted);
-                        need_state_push = true;
-                    }
-
-                    ui.add_space(12.0);
-                    ui.strong("Display 2 Clean Projector");
-                    let mon_label = self
-                        .monitors
-                        .get(self.projector_monitor_index)
-                        .map(|m| m.name.as_str())
-                        .unwrap_or("No monitor");
-                    egui::ComboBox::from_id_salt("projector_mon")
-                        .selected_text(mon_label)
-                        .width(260.0)
-                        .show_ui(ui, |ui| {
-                            for m in &self.monitors {
-                                if ui
-                                    .selectable_label(
-                                        self.projector_monitor_index == m.index,
-                                        &m.name,
+                                    .add(
+                                        egui::Slider::new(&mut gain, 0.0..=2.0)
+                                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                            .text("Gain"),
                                     )
-                                    .clicked()
+                                    .changed()
                                 {
-                                    self.projector_monitor_index = m.index;
+                                    audio_changed = true;
+                                }
+                                ui.add_space(4.0);
+                                vu_meter(ui, if muted { 0.0 } else { peak });
+                            },
+                        );
+
+                        if mute_header_changed {
+                            muted = mute_header;
+                            audio_changed = true;
+                        }
+
+                        if audio_changed {
+                            self.audio_engine
+                                .configure(in_sel, out_sel, passthrough, gain, muted);
+                            need_state_push = true;
+                        }
+
+                        ui.add_space(10.0);
+
+                        let proj_was_on = self.projector_enabled;
+                        section_card(
+                            ui,
+                            "Display 2 projector",
+                            |ui| {
+                                let st = if proj_was_on {
+                                    (TallyState::Live, "Open")
+                                } else {
+                                    (TallyState::Offline, "Closed")
+                                };
+                                tally_badge(ui, st.0, st.1);
+                            },
+                            |ui| {
+                                let mon_label = self
+                                    .monitors
+                                    .get(self.projector_monitor_index)
+                                    .map(|m| m.name.as_str())
+                                    .unwrap_or("No monitor");
+                                egui::ComboBox::from_id_salt("projector_mon")
+                                    .selected_text(mon_label)
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        for m in &self.monitors {
+                                            if ui
+                                                .selectable_label(
+                                                    self.projector_monitor_index == m.index,
+                                                    &m.name,
+                                                )
+                                                .clicked()
+                                            {
+                                                self.projector_monitor_index = m.index;
+                                                need_projector_sync = true;
+                                                need_state_push = true;
+                                            }
+                                        }
+                                    });
+                                if ui
+                                    .checkbox(&mut self.projector_topmost, "Always on top")
+                                    .changed()
+                                {
                                     need_projector_sync = true;
                                     need_state_push = true;
                                 }
-                            }
-                        });
-                    if ui
-                        .checkbox(&mut self.projector_topmost, "Always on Top")
-                        .changed()
-                    {
-                        need_projector_sync = true;
-                        need_state_push = true;
-                    }
-                    if ui
-                        .checkbox(
-                            &mut self.confine_cursor_to_primary,
-                            "Confine Mouse to Primary Display",
-                        )
-                        .changed()
-                    {
-                        need_projector_sync = true;
-                        need_state_push = true;
-                    }
+                                if ui
+                                    .checkbox(
+                                        &mut self.confine_cursor_to_primary,
+                                        "Confine cursor to primary",
+                                    )
+                                    .changed()
+                                {
+                                    need_projector_sync = true;
+                                    need_state_push = true;
+                                }
+                                ui.add_space(6.0);
+                                let full_w = ui.available_width();
+                                let btn_label = if self.projector_enabled {
+                                    "Close projector"
+                                } else {
+                                    "Open clean projector"
+                                };
+                                if self.projector_enabled {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(btn_label)
+                                                    .color(TEXT_PRIMARY)
+                                                    .size(12.5)
+                                                    .strong(),
+                                            )
+                                            .fill(studio_ui::theme::BG_RAISED)
+                                            .stroke(egui::Stroke::new(
+                                                1.0_f32,
+                                                studio_ui::theme::HAIRLINE_STRONG,
+                                            ))
+                                            .corner_radius(egui::CornerRadius::same(
+                                                studio_ui::theme::RADIUS_CONTROL,
+                                            ))
+                                            .min_size(egui::vec2(full_w, 32.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.projector_enabled = false;
+                                        need_projector_sync = true;
+                                        need_state_push = true;
+                                    }
+                                } else if primary_button(ui, btn_label, Some(full_w)).clicked() {
+                                    self.projector_enabled = true;
+                                    need_projector_sync = true;
+                                    need_state_push = true;
+                                }
+                            },
+                        );
 
-                    let proj_btn = egui::Button::new(if self.projector_enabled {
-                        "Close Projector (Display 2)"
-                    } else {
-                        "Open Clean Projector (Display 2)"
-                    })
-                    .min_size(egui::vec2(260.0, 34.0))
-                    .fill(if self.projector_enabled {
-                        egui::Color32::from_rgb(40, 145, 95)
-                    } else {
-                        egui::Color32::from_rgb(56, 108, 210)
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(&self.status_banner)
+                                .color(TEXT_SECONDARY)
+                                .size(11.5),
+                        );
                     });
-                    if ui.add(proj_btn).clicked() {
-                        self.projector_enabled = !self.projector_enabled;
-                        need_projector_sync = true;
-                        need_state_push = true;
-                    }
-
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.small(&self.status_banner);
                 });
 
-            // Central interactive preview canvas
-            egui::CentralPanel::default().show(ctx, |ui| {
-                if let Some(tex_id) = self.preview_egui_id {
-                    let avail = ui.available_size();
-                    let aspect = PREVIEW_W as f32 / PREVIEW_H as f32;
-                    let draw_w = avail.x.min(avail.y * aspect).max(100.0);
-                    let draw_h = draw_w / aspect;
-                    let (rect, response) = ui.allocate_exact_size(
-                        egui::vec2(draw_w, draw_h),
-                        egui::Sense::click_and_drag(),
-                    );
-                    ui.painter().image(
-                        tex_id,
-                        rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
-
-                    // Interactive overlay frames (drag & resize)
-                    let changed = draw_overlay_handles(
+            // Central Calibrated Program Monitor (#0B0B0C)
+            egui::CentralPanel::default()
+                .frame(monitor_frame())
+                .show(ctx, |ui| {
+                    let telemetry = MonitorTelemetryBar {
+                        format_label: &cap_tel.pixel_format,
+                        resolution_label: format!("{}×{}", cap_tel.width, cap_tel.height),
+                        fps_label: format!("{:.0} cap / {:.0} render fps", cap_tel.fps, self.render_fps),
+                        latency_label: format!("{:.1} ms", self.frame_latency_ms),
+                        clean_feed_bypass: self.clean_feed_bypass,
+                    };
+                    let outcome = draw_program_monitor(
                         ui,
-                        rect,
-                        &response,
+                        self.preview_egui_id,
+                        PREVIEW_W as f32 / PREVIEW_H as f32,
                         &mut self.overlays,
                         &mut self.selected_overlay,
                         &mut self.drag_state,
+                        &telemetry,
+                        "Initializing program monitor",
+                        "Starting GPU compositor",
                     );
-                    if changed {
+                    if outcome.updated_overlay.is_some() || outcome.drag_finished_id.is_some() {
                         need_state_push = true;
                     }
-                } else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label("Initializing GPU preview...");
-                    });
-                }
-            });
+                });
         });
 
         // Paint egui into Display 1 surface
@@ -1585,120 +1628,6 @@ impl ApplicationHandler for StudioApp {
     }
 }
 
-fn draw_overlay_handles(
-    ui: &egui::Ui,
-    canvas_rect: egui::Rect,
-    response: &egui::Response,
-    overlays: &mut [OverlaySpec],
-    selected_id: &mut Option<OverlayId>,
-    drag_state: &mut Option<ActiveDrag>,
-) -> bool {
-    let mut changed = false;
-    let pointer = ui.input(|i| i.pointer.interact_pos());
-
-    // Draw outlines for visible overlays
-    for ov in overlays.iter() {
-        if !ov.transform.visible {
-            continue;
-        }
-        let r = egui::Rect::from_min_size(
-            egui::pos2(
-                canvas_rect.left() + ov.transform.x * canvas_rect.width(),
-                canvas_rect.top() + ov.transform.y * canvas_rect.height(),
-            ),
-            egui::vec2(
-                ov.transform.width * canvas_rect.width(),
-                ov.transform.height * canvas_rect.height(),
-            ),
-        );
-        let is_sel = *selected_id == Some(ov.id);
-        let stroke_color = if is_sel {
-            egui::Color32::from_rgb(76, 175, 255)
-        } else {
-            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 75)
-        };
-        ui.painter()
-            .rect_stroke(r, 2.0, egui::Stroke::new(if is_sel { 2.0_f32 } else { 1.0_f32 }, stroke_color), egui::StrokeKind::Inside);
-        if is_sel {
-            let handle = egui::Rect::from_center_size(r.right_bottom(), egui::vec2(12.0, 12.0));
-            ui.painter()
-                .rect_filled(handle, 2.0, egui::Color32::from_rgb(76, 175, 255));
-        }
-    }
-
-    if response.drag_started() {
-        if let Some(pos) = pointer {
-            // Check topmost overlay first
-            let mut order: Vec<usize> = (0..overlays.len()).collect();
-            order.sort_by_key(|&i| -overlays[i].transform.z_index);
-            for i in order {
-                let ov = &overlays[i];
-                if !ov.transform.visible {
-                    continue;
-                }
-                let r = egui::Rect::from_min_size(
-                    egui::pos2(
-                        canvas_rect.left() + ov.transform.x * canvas_rect.width(),
-                        canvas_rect.top() + ov.transform.y * canvas_rect.height(),
-                    ),
-                    egui::vec2(
-                        ov.transform.width * canvas_rect.width(),
-                        ov.transform.height * canvas_rect.height(),
-                    ),
-                );
-                let handle =
-                    egui::Rect::from_center_size(r.right_bottom(), egui::vec2(18.0, 18.0));
-                if handle.contains(pos) {
-                    *selected_id = Some(ov.id);
-                    *drag_state = Some(ActiveDrag {
-                        id: ov.id,
-                        mode: DragMode::ResizeBottomRight,
-                        start_mouse: pos,
-                        start_transform: ov.transform.clone(),
-                    });
-                    break;
-                } else if r.contains(pos) {
-                    *selected_id = Some(ov.id);
-                    *drag_state = Some(ActiveDrag {
-                        id: ov.id,
-                        mode: DragMode::Move,
-                        start_mouse: pos,
-                        start_transform: ov.transform.clone(),
-                    });
-                    break;
-                }
-            }
-        }
-    }
-
-    if response.dragged() {
-        if let (Some(drag), Some(pos)) = (drag_state.as_ref(), pointer) {
-            if let Some(ov) = overlays.iter_mut().find(|o| o.id == drag.id) {
-                let dx = (pos.x - drag.start_mouse.x) / canvas_rect.width();
-                let dy = (pos.y - drag.start_mouse.y) / canvas_rect.height();
-                match drag.mode {
-                    DragMode::Move => {
-                        ov.transform.x = drag.start_transform.x + dx;
-                        ov.transform.y = drag.start_transform.y + dy;
-                    }
-                    DragMode::ResizeBottomRight => {
-                        ov.transform.width = drag.start_transform.width + dx;
-                        ov.transform.height = drag.start_transform.height + dy;
-                    }
-                }
-                ov.transform = ov.transform.clone().clamped();
-                changed = true;
-            }
-        }
-    }
-
-    if response.drag_stopped() {
-        *drag_state = None;
-    }
-
-    changed
-}
-
 fn pick_low_latency_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
     if modes.contains(&wgpu::PresentMode::Mailbox) {
         wgpu::PresentMode::Mailbox
@@ -1707,13 +1636,6 @@ fn pick_low_latency_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMo
     } else {
         wgpu::PresentMode::Fifo
     }
-}
-
-fn configure_egui_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = egui::Color32::from_rgb(18, 22, 30);
-    visuals.panel_fill = egui::Color32::from_rgb(20, 24, 33);
-    ctx.set_visuals(visuals);
 }
 
 fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {

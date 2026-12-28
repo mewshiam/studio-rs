@@ -1,0 +1,339 @@
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, TextureId, Ui,
+};
+use protocol::{OverlayId, OverlaySpec, OverlayTransform};
+
+use crate::theme::{
+    ACCENT, ALERT_RED, BG_CARD, BG_CHROME, BG_MONITOR, HAIRLINE, HAIRLINE_STRONG, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use crate::widgets::keycap;
+
+#[derive(Clone, Copy)]
+pub enum DragMode {
+    Move,
+    ResizeBottomRight,
+}
+
+pub struct ActiveDrag {
+    pub id: OverlayId,
+    pub mode: DragMode,
+    pub start_mouse: Pos2,
+    pub start_transform: OverlayTransform,
+}
+
+pub struct MonitorTelemetryBar<'a> {
+    pub format_label: &'a str,
+    pub resolution_label: String,
+    pub fps_label: String,
+    pub latency_label: String,
+    pub clean_feed_bypass: bool,
+}
+
+pub struct MonitorOutcome {
+    /// Overlay ID currently being dragged or changed this frame
+    pub updated_overlay: Option<OverlayId>,
+    /// True once on pointer release after a drag
+    pub drag_finished_id: Option<OverlayId>,
+}
+
+/// Renders the calibrated 16:9 Program Monitor with hairline bezel, interactive overlay frames,
+/// live coordinate badge while selected, and a quiet telemetry + keycap footer strip.
+pub fn draw_program_monitor(
+    ui: &mut Ui,
+    texture: Option<TextureId>,
+    aspect_ratio: f32,
+    overlays: &mut [OverlaySpec],
+    selected_id: &mut Option<OverlayId>,
+    drag_state: &mut Option<ActiveDrag>,
+    telemetry: &MonitorTelemetryBar<'_>,
+    empty_title: &str,
+    empty_hint: &str,
+) -> MonitorOutcome {
+    let mut outcome = MonitorOutcome {
+        updated_overlay: None,
+        drag_finished_id: None,
+    };
+
+    let footer_h = 34.0;
+    let avail = ui.available_size();
+    let max_h = (avail.y - footer_h - 10.0).max(120.0);
+    let draw_w = avail.x.min(max_h * aspect_ratio).max(160.0);
+    let draw_h = draw_w / aspect_ratio;
+
+    // Vertically center monitor inside the calm #0B0B0C surround
+    let top_pad = ((max_h - draw_h) * 0.5).max(0.0);
+    if top_pad > 2.0 {
+        ui.add_space(top_pad);
+    }
+
+    ui.horizontal(|ui| {
+        let left_pad = ((ui.available_width() - draw_w) * 0.5).max(0.0);
+        if left_pad > 1.0 {
+            ui.add_space(left_pad);
+        }
+
+        let (rect, response) = ui.allocate_exact_size(vec2(draw_w, draw_h), Sense::click_and_drag());
+        let painter = ui.painter();
+
+        // Dark screen surface inside bezel
+        painter.rect_filled(rect, CornerRadius::same(4), BG_CHROME);
+
+        if let Some(tex_id) = texture {
+            painter.image(
+                tex_id,
+                rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+
+            // Overlay bounds & selection handles
+            let pointer = ui.input(|i| i.pointer.interact_pos());
+            for ov in overlays.iter() {
+                if !ov.transform.visible {
+                    continue;
+                }
+                let r = overlay_rect(rect, &ov.transform);
+                let is_sel = *selected_id == Some(ov.id);
+                let stroke = if is_sel {
+                    Stroke::new(1.5_f32, ACCENT)
+                } else {
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 58))
+                };
+                painter.rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Inside);
+
+                if is_sel {
+                    let handle = Rect::from_center_size(r.right_bottom(), vec2(10.0, 10.0));
+                    painter.rect_filled(handle, CornerRadius::same(2), ACCENT);
+                    painter.rect_stroke(
+                        handle,
+                        CornerRadius::same(2),
+                        Stroke::new(1.0_f32, Color32::WHITE),
+                        StrokeKind::Outside,
+                    );
+
+                    // Compact mono coordinate badge above selected overlay
+                    let coords = format!(
+                        "{}  {:.0}%×{:.0}%",
+                        ov.name,
+                        ov.transform.width * 100.0,
+                        ov.transform.height * 100.0
+                    );
+                    let badge_pos = pos2(r.left(), (r.top() - 20.0).max(rect.top() + 4.0));
+                    let galley = painter.layout_no_wrap(
+                        coords,
+                        FontId::monospace(10.5),
+                        TEXT_PRIMARY,
+                    );
+                    let bg_rect = Rect::from_min_size(
+                        badge_pos,
+                        vec2(galley.size().x + 10.0, galley.size().y + 4.0),
+                    );
+                    painter.rect_filled(
+                        bg_rect,
+                        CornerRadius::same(3),
+                        Color32::from_rgba_unmultiplied(0x0B, 0x0B, 0x0C, 215),
+                    );
+                    painter.rect_stroke(
+                        bg_rect,
+                        CornerRadius::same(3),
+                        Stroke::new(1.0_f32, ACCENT),
+                        StrokeKind::Inside,
+                    );
+                    painter.galley(bg_rect.min + vec2(5.0, 2.0), galley, TEXT_PRIMARY);
+                }
+            }
+
+            // Drag & click selection
+            if response.clicked() {
+                if let Some(pos) = pointer {
+                    let mut hit = None;
+                    let mut order: Vec<usize> = (0..overlays.len()).collect();
+                    order.sort_by_key(|&i| -overlays[i].transform.z_index);
+                    for i in order {
+                        let ov = &overlays[i];
+                        if !ov.transform.visible {
+                            continue;
+                        }
+                        if overlay_rect(rect, &ov.transform).contains(pos) {
+                            hit = Some(ov.id);
+                            break;
+                        }
+                    }
+                    *selected_id = hit;
+                }
+            }
+
+            if response.drag_started() {
+                if let Some(pos) = pointer {
+                    let mut order: Vec<usize> = (0..overlays.len()).collect();
+                    order.sort_by_key(|&i| -overlays[i].transform.z_index);
+                    for i in order {
+                        let ov = &overlays[i];
+                        if !ov.transform.visible {
+                            continue;
+                        }
+                        let r = overlay_rect(rect, &ov.transform);
+                        let handle = Rect::from_center_size(r.right_bottom(), vec2(18.0, 18.0));
+                        if handle.contains(pos) {
+                            *selected_id = Some(ov.id);
+                            *drag_state = Some(ActiveDrag {
+                                id: ov.id,
+                                mode: DragMode::ResizeBottomRight,
+                                start_mouse: pos,
+                                start_transform: ov.transform.clone(),
+                            });
+                            break;
+                        } else if r.contains(pos) {
+                            *selected_id = Some(ov.id);
+                            *drag_state = Some(ActiveDrag {
+                                id: ov.id,
+                                mode: DragMode::Move,
+                                start_mouse: pos,
+                                start_transform: ov.transform.clone(),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if response.dragged() {
+                if let (Some(drag), Some(pos)) = (drag_state.as_ref(), pointer) {
+                    if let Some(ov) = overlays.iter_mut().find(|o| o.id == drag.id) {
+                        let dx = (pos.x - drag.start_mouse.x) / rect.width();
+                        let dy = (pos.y - drag.start_mouse.y) / rect.height();
+                        match drag.mode {
+                            DragMode::Move => {
+                                ov.transform.x = drag.start_transform.x + dx;
+                                ov.transform.y = drag.start_transform.y + dy;
+                            }
+                            DragMode::ResizeBottomRight => {
+                                ov.transform.width = drag.start_transform.width + dx;
+                                ov.transform.height = drag.start_transform.height + dy;
+                            }
+                        }
+                        ov.transform = ov.transform.clone().clamped();
+                        outcome.updated_overlay = Some(ov.id);
+                    }
+                }
+            }
+
+            if response.drag_stopped() {
+                if let Some(drag) = drag_state.take() {
+                    outcome.drag_finished_id = Some(drag.id);
+                }
+            }
+        } else {
+            // Quiet empty monitor state
+            let c = rect.center();
+            painter.text(
+                c - vec2(0.0, 10.0),
+                Align2::CENTER_CENTER,
+                empty_title,
+                FontId::proportional(15.0),
+                TEXT_PRIMARY,
+            );
+            painter.text(
+                c + vec2(0.0, 14.0),
+                Align2::CENTER_CENTER,
+                empty_hint,
+                FontId::proportional(12.5),
+                TEXT_MUTED,
+            );
+        }
+
+        // Clean outer bezel stroke (turns red hairline during Clean Feed Bypass)
+        let bezel_color = if telemetry.clean_feed_bypass {
+            ALERT_RED
+        } else {
+            HAIRLINE_STRONG
+        };
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(if telemetry.clean_feed_bypass { 1.5_f32 } else { 1.0_f32 }, bezel_color),
+            StrokeKind::Outside,
+        );
+
+        // Subtle top-left corner indicator when Clean Feed Bypass is active
+        if telemetry.clean_feed_bypass {
+            let tag_rect = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(118.0, 22.0));
+            painter.rect_filled(tag_rect, CornerRadius::same(4), ALERT_RED);
+            painter.text(
+                tag_rect.center(),
+                Align2::CENTER_CENTER,
+                "CLEAN FEED",
+                FontId::monospace(10.5),
+                Color32::WHITE,
+            );
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // Bottom telemetry + shortcut keycap strip
+    Frame::new()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let mono = FontId::monospace(11.5);
+                ui.label(
+                    RichText::new(telemetry.resolution_label.as_str())
+                        .font(mono.clone())
+                        .color(TEXT_PRIMARY),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new(telemetry.format_label)
+                        .font(mono.clone())
+                        .color(TEXT_SECONDARY),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new(telemetry.fps_label.as_str())
+                        .font(mono.clone())
+                        .color(TEXT_SECONDARY),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new(telemetry.latency_label.as_str())
+                        .font(mono)
+                        .color(TEXT_MUTED),
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("Delete").color(TEXT_MUTED).size(11.0));
+                    keycap(ui, "Del");
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Hide").color(TEXT_MUTED).size(11.0));
+                    keycap(ui, "H");
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Clean").color(TEXT_MUTED).size(11.0));
+                    keycap(ui, "B");
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Paste").color(TEXT_MUTED).size(11.0));
+                    keycap(ui, "Ctrl+V");
+                });
+            });
+        });
+
+    let _ = BG_MONITOR;
+    outcome
+}
+
+fn overlay_rect(canvas_rect: Rect, t: &OverlayTransform) -> Rect {
+    Rect::from_min_size(
+        pos2(
+            canvas_rect.left() + t.x * canvas_rect.width(),
+            canvas_rect.top() + t.y * canvas_rect.height(),
+        ),
+        vec2(t.width * canvas_rect.width(), t.height * canvas_rect.height()),
+    )
+}

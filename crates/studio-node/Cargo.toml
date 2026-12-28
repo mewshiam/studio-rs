@@ -12,6 +12,7 @@ protocol.workspace = true
 capture-win.workspace = true
 compositor.workspace = true
 net-transport.workspace = true
+studio-ui.workspace = true
 egui.workspace = true
 egui-winit.workspace = true
 egui-wgpu.workspace = true
