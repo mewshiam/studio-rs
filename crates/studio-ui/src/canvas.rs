@@ -55,7 +55,7 @@ pub fn draw_program_monitor(
     };
 
     let full = ui.available_size();
-    let footer_h = 34.0_f32;
+    let footer_h = 38.0_f32;
     let gap = 12.0_f32;
     let monitor_area_h = (full.y - footer_h - gap).max(100.0);
 
@@ -297,11 +297,11 @@ pub fn draw_program_monitor(
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, HAIRLINE))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 6))
+        .inner_margin(Margin::symmetric(14, 7))
         .show(ui, |ui| {
-            let inner_w = (bar_w - 24.0).max(160.0);
+            let inner_w = (bar_w - 28.0).max(160.0);
             ui.set_width(inner_w);
-            ui.set_height(footer_h - 12.0);
+            ui.set_height(24.0);
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let mono = FontId::monospace(11.5);
@@ -310,19 +310,19 @@ pub fn draw_program_monitor(
                         .font(mono.clone())
                         .color(TEXT_PRIMARY),
                 );
-                ui.label(RichText::new("·").color(TEXT_MUTED));
+                ui.label(RichText::new("·").size(12.0).color(TEXT_MUTED));
                 ui.label(
                     RichText::new(telemetry.format_label)
                         .font(mono.clone())
                         .color(TEXT_SECONDARY),
                 );
-                ui.label(RichText::new("·").color(TEXT_MUTED));
+                ui.label(RichText::new("·").size(12.0).color(TEXT_MUTED));
                 ui.label(
                     RichText::new(telemetry.fps_label.as_str())
                         .font(mono.clone())
                         .color(TEXT_SECONDARY),
                 );
-                ui.label(RichText::new("·").color(TEXT_MUTED));
+                ui.label(RichText::new("·").size(12.0).color(TEXT_MUTED));
                 ui.label(
                     RichText::new(telemetry.latency_label.as_str())
                         .font(mono)

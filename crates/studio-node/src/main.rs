@@ -1188,6 +1188,7 @@ impl StudioApp {
                                 }
                             },
                             |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
                                 ui.label(egui::RichText::new("Input").color(TEXT_MUTED).size(11.5));
                                 egui::ComboBox::from_id_salt("audio_in")
                                     .selected_text(in_sel.as_deref().unwrap_or("None"))
@@ -1212,6 +1213,7 @@ impl StudioApp {
                                         }
                                     });
 
+                                ui.add_space(4.0);
                                 ui.label(egui::RichText::new("Output").color(TEXT_MUTED).size(11.5));
                                 egui::ComboBox::from_id_salt("audio_out")
                                     .selected_text(out_sel.as_deref().unwrap_or("System default"))
@@ -1468,8 +1470,8 @@ impl ApplicationHandler for StudioApp {
 
         let attrs = Window::default_attributes()
             .with_title("Studio Node")
-            .with_inner_size(LogicalSize::new(1360.0, 820.0))
-            .with_min_inner_size(LogicalSize::new(1024.0, 640.0));
+            .with_inner_size(LogicalSize::new(1280.0, 720.0))
+            .with_min_inner_size(LogicalSize::new(960.0, 560.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("create control window"));
         let surface = self
             .instance

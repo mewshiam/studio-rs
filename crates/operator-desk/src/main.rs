@@ -568,6 +568,7 @@ impl eframe::App for OperatorApp {
                             }
                         },
                         |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             ui.label(
                                 egui::RichText::new("Share from this PC")
                                     .color(TEXT_MUTED)
@@ -589,7 +590,7 @@ impl eframe::App for OperatorApp {
                                     }
                                 });
 
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new("Capture on System 2")
                                     .color(TEXT_MUTED)
@@ -692,7 +693,8 @@ impl eframe::App for OperatorApp {
             .frame(right_sidebar_frame())
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    section_card(
+                    ui.add_enabled_ui(connected, |ui| {
+                        section_card(
                         ui,
                         "Video input",
                         |ui| {
@@ -731,7 +733,11 @@ impl eframe::App for OperatorApp {
                     let mut a_in = self.remote_state.active_audio_input.clone();
                     let mut a_out = self.remote_state.active_audio_output.clone();
                     let mut passthrough = self.remote_state.audio_passthrough;
-                    let mut gain = self.remote_state.audio_gain;
+                    let mut gain = if connected {
+                        self.remote_state.audio_gain
+                    } else {
+                        1.0
+                    };
                     let mut muted = self.remote_state.audio_muted;
                     let mut audio_dirty = false;
                     let peak = self.remote_state.audio_peak_level.clamp(0.0, 1.0);
@@ -747,6 +753,7 @@ impl eframe::App for OperatorApp {
                             }
                         },
                         |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             ui.label(egui::RichText::new("Input").color(TEXT_MUTED).size(11.5));
                             egui::ComboBox::from_id_salt("r_audio_in")
                                 .selected_text(a_in.as_deref().unwrap_or("None"))
@@ -771,6 +778,7 @@ impl eframe::App for OperatorApp {
                                     }
                                 });
 
+                            ui.add_space(4.0);
                             ui.label(egui::RichText::new("Output").color(TEXT_MUTED).size(11.5));
                             egui::ComboBox::from_id_salt("r_audio_out")
                                 .selected_text(a_out.as_deref().unwrap_or("System default"))
@@ -906,6 +914,7 @@ impl eframe::App for OperatorApp {
                             confine_cursor_to_primary: clip,
                         });
                     }
+                    }); // end add_enabled_ui(connected)
 
                     ui.add_space(10.0);
                     ui.label(
@@ -1004,8 +1013,8 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Operator Desk")
-            .with_inner_size([1360.0, 820.0])
-            .with_min_inner_size([1024.0, 640.0]),
+            .with_inner_size([1280.0, 720.0])
+            .with_min_inner_size([960.0, 560.0]),
         ..Default::default()
     };
 

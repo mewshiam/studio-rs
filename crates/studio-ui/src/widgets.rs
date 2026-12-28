@@ -30,7 +30,7 @@ impl TallyState {
     }
 }
 
-/// Quiet hairline tally pill with a crisp vector status dot (zero unicode bullets or glow).
+/// Quiet hairline tally pill with a crisp vector status dot always on the left (even inside right-to-left rows).
 pub fn tally_badge(ui: &mut Ui, state: TallyState, label: &str) {
     let dot_color = state.dot_color();
     Frame::new()
@@ -39,7 +39,8 @@ pub fn tally_badge(ui: &mut Ui, state: TallyState, label: &str) {
         .corner_radius(CornerRadius::same(RADIUS_CONTROL))
         .inner_margin(Margin::symmetric(9, 4))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.set_min_height(16.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (dot_rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 3.1, dot_color);
@@ -141,14 +142,13 @@ pub fn primary_button(ui: &mut Ui, label: &str, min_width: Option<f32>) -> Respo
         w.active.fg_stroke = Stroke::new(1.0_f32, PRIMARY_INK);
         w.active.corner_radius = r;
 
-        let mut btn = Button::new(RichText::new(label).color(PRIMARY_INK).size(12.5).strong())
+        let btn = Button::new(RichText::new(label).color(PRIMARY_INK).size(12.5).strong())
             .corner_radius(r);
-        btn = if let Some(mw) = min_width {
-            btn.min_size(vec2(mw, 32.0))
+        if let Some(mw) = min_width {
+            ui.add_sized(vec2(mw, 32.0), btn)
         } else {
-            btn.min_size(vec2(0.0, 28.0))
-        };
-        ui.add(btn)
+            ui.add(btn.min_size(vec2(0.0, 26.0)))
+        }
     })
     .inner
 }
@@ -164,14 +164,14 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     )
 }
 
-/// Full-width raised secondary action button.
+/// Full-width raised secondary action button with centered text.
 pub fn secondary_button_full(ui: &mut Ui, label: &str, width: f32) -> Response {
-    ui.add(
+    ui.add_sized(
+        vec2(width, 32.0),
         Button::new(RichText::new(label).color(TEXT_PRIMARY).size(12.5).strong())
             .fill(BG_RAISED)
             .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
-            .corner_radius(CornerRadius::same(RADIUS_CONTROL))
-            .min_size(vec2(width, 32.0)),
+            .corner_radius(CornerRadius::same(RADIUS_CONTROL)),
     )
 }
 
@@ -219,19 +219,21 @@ pub fn bypass_button(ui: &mut Ui, active: bool) -> Response {
     }
 }
 
-/// Small keyboard shortcut keycap.
+/// Small keyboard shortcut keycap (always left-to-right centered).
 pub fn keycap(ui: &mut Ui, text: &str) {
     Frame::new()
         .fill(BG_RAISED)
         .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
         .corner_radius(CornerRadius::same(RADIUS_KEYCAP))
-        .inner_margin(Margin::symmetric(5, 1))
+        .inner_margin(Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .font(FontId::monospace(10.0))
-                    .color(TEXT_SECONDARY),
-            );
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(text)
+                        .font(FontId::monospace(10.5))
+                        .color(TEXT_SECONDARY),
+                );
+            });
         });
 }
 
