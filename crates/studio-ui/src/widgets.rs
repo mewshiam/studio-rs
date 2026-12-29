@@ -2,13 +2,14 @@ use egui::{
     pos2, vec2, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect,
     Response, RichText, Sense, Stroke, StrokeKind, Ui,
 };
-use protocol::{OverlayKind, OverlaySpec};
+use protocol::{HotkeyBinding, OverlayKind, OverlaySpec, TextAlign};
 
+use crate::rtl;
 use crate::theme::{
-    ACCENT, ALERT_RED, ALERT_RED_ACTIVE, ALERT_RED_HOVER, BG_CARD, BG_HOVER, BG_RAISED, HAIRLINE,
-    HAIRLINE_STRONG, LIVE_GREEN, PRIMARY_ACTIVE, PRIMARY_FILL, PRIMARY_HOVER, PRIMARY_INK,
-    RADIUS_CARD, RADIUS_CONTROL, RADIUS_KEYCAP, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    WARN_AMBER,
+    ACCENT, ALERT_RED, ALERT_RED_ACTIVE, ALERT_RED_HOVER, BG_CARD, BG_CHROME, BG_HOVER, BG_RAISED,
+    HAIRLINE, HAIRLINE_STRONG, LIVE_GREEN, PRIMARY_ACTIVE, PRIMARY_FILL, PRIMARY_HOVER,
+    PRIMARY_INK, RADIUS_CARD, RADIUS_CONTROL, RADIUS_KEYCAP, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, WARN_AMBER,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,8 +186,15 @@ pub fn secondary_button_full(ui: &mut Ui, label: &str, width: f32) -> Response {
 }
 
 /// Clean Feed Bypass toggle button with proper red hover/active states when engaged.
-pub fn bypass_button(ui: &mut Ui, active: bool) -> Response {
+pub fn bypass_button(ui: &mut Ui, active: bool, hotkey_label: &str) -> Response {
     let r = CornerRadius::same(RADIUS_CONTROL);
+    let hk = if hotkey_label.is_empty() {
+        "B"
+    } else {
+        hotkey_label
+    };
+    let on_tip = format!("Restore overlays on output (hotkey: {hk} / B)");
+    let off_tip = format!("Hide all overlays on output (hotkey: {hk} / B)");
     if active {
         ui.scope(|ui| {
             let w = &mut ui.visuals_mut().widgets;
@@ -213,7 +221,7 @@ pub fn bypass_button(ui: &mut Ui, active: bool) -> Response {
                     .corner_radius(r)
                     .min_size(vec2(0.0, 26.0)),
             )
-            .on_hover_text("Restore overlays on output (shortcut: B)")
+            .on_hover_text(on_tip)
         })
         .inner
     } else {
@@ -224,7 +232,7 @@ pub fn bypass_button(ui: &mut Ui, active: bool) -> Response {
                 .corner_radius(r)
                 .min_size(vec2(0.0, 26.0)),
         )
-        .on_hover_text("Hide all overlays on output (shortcut: B)")
+        .on_hover_text(off_tip)
     }
 }
 
@@ -415,7 +423,7 @@ pub fn layer_row(
                 };
                 let label_resp = ui.add_sized(
                     vec2(max_name_w, 20.0),
-                    egui::Label::new(RichText::new(name).color(name_color).size(12.0))
+                    egui::Label::new(rtl::ui_rich_text(name, 12.0, name_color))
                         .truncate()
                         .sense(Sense::click()),
                 );
@@ -479,24 +487,102 @@ pub fn overlay_inspector(ui: &mut Ui, ov: &mut OverlaySpec) -> bool {
         text_color,
         bg_color,
         padding,
+        align,
     } = &mut ov.kind
     {
+        let has_rtl = rtl::contains_rtl(content);
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("Text content (English / فارسی)")
-                .color(TEXT_MUTED)
-                .size(11.5),
-        );
-        if ui
-            .add(
-                egui::TextEdit::multiline(content)
-                    .desired_rows(3)
-                    .desired_width(ui.available_width()),
-            )
-            .changed()
-        {
+        ui.label(rtl::ui_rich_text(
+            "Text content (English / فارسی)",
+            11.5,
+            TEXT_MUTED,
+        ));
+        let mut te = egui::TextEdit::multiline(content)
+            .desired_rows(3)
+            .desired_width(ui.available_width());
+        if has_rtl || *align == TextAlign::Right {
+            te = te.font(FontId::new(13.0, rtl::persian_font_family()));
+            let h_align = match *align {
+                TextAlign::Left => Align::LEFT,
+                TextAlign::Center => Align::Center,
+                TextAlign::Right | TextAlign::Auto => Align::RIGHT,
+            };
+            te = te.horizontal_align(h_align);
+        } else if *align == TextAlign::Center {
+            te = te.horizontal_align(Align::Center);
+        }
+        if ui.add(te).changed() {
             changed = true;
         }
+
+        if has_rtl {
+            let shaped_preview = rtl::shape_for_egui(content);
+            Frame::new()
+                .fill(BG_CHROME)
+                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                .corner_radius(CornerRadius::same(RADIUS_KEYCAP))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let layout_align = match *align {
+                        TextAlign::Left => Layout::left_to_right(Align::Center),
+                        TextAlign::Center => Layout::top_down(Align::Center),
+                        TextAlign::Right | TextAlign::Auto => {
+                            Layout::top_down(Align::RIGHT)
+                        }
+                    };
+                    ui.with_layout(layout_align, |ui| {
+                        ui.label(
+                            RichText::new(shaped_preview.as_ref())
+                                .font(FontId::new(13.0, rtl::persian_font_family()))
+                                .color(TEXT_PRIMARY),
+                        );
+                    });
+                });
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Align").color(TEXT_MUTED).size(11.5));
+            let gap = 4.0_f32;
+            let btn_w = ((ui.available_width() - gap * 3.0) / 4.0).max(36.0);
+            ui.spacing_mut().item_spacing.x = gap;
+            for (val, label) in [
+                (TextAlign::Auto, "Auto"),
+                (TextAlign::Left, "L"),
+                (TextAlign::Center, "C"),
+                (TextAlign::Right, "R"),
+            ] {
+                let active = *align == val;
+                let fill = if active { BG_HOVER } else { BG_RAISED };
+                let stroke = if active {
+                    Stroke::new(1.0_f32, ACCENT)
+                } else {
+                    Stroke::new(1.0_f32, HAIRLINE)
+                };
+                let fg = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+                if ui
+                    .add(
+                        Button::new(RichText::new(label).size(11.0).color(fg))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(vec2(btn_w, 22.0)),
+                    )
+                    .on_hover_text(match val {
+                        TextAlign::Auto => "Auto (RTL right, LTR left)",
+                        TextAlign::Left => "Align left",
+                        TextAlign::Center => "Align center",
+                        TextAlign::Right => "Align right (RTL)",
+                    })
+                    .clicked()
+                {
+                    *align = val;
+                    changed = true;
+                }
+            }
+        });
+
         if ui
             .add(egui::Slider::new(font_size, 12.0..=120.0).text("Size"))
             .changed()
@@ -661,4 +747,293 @@ pub fn overlay_inspector(ui: &mut Ui, ov: &mut OverlaySpec) -> bool {
     });
 
     changed
+}
+
+/// Prominent Talkback button supporting both Toggle and Push-to-Talk (hold) modes.
+/// Returns `(clicked_toggle, ptt_held)`.
+pub fn talkback_button(
+    ui: &mut Ui,
+    live: bool,
+    push_to_talk: bool,
+    enabled: bool,
+    hotkey_label: &str,
+    width: f32,
+) -> (bool, bool) {
+    let hk = if hotkey_label.is_empty() {
+        "none"
+    } else {
+        hotkey_label
+    };
+    let label = if push_to_talk {
+        if live {
+            "Talking (PTT) · Live"
+        } else {
+            "Hold to talk (PTT)"
+        }
+    } else if live {
+        "Talking · Click to stop"
+    } else if enabled {
+        "Talkback armed"
+    } else {
+        "Talk to User 1"
+    };
+    let tip = if push_to_talk {
+        format!("Hold button or global hotkey ({hk}) to talk to User 1")
+    } else {
+        format!("Toggle one-way talkback to User 1 (global hotkey: {hk})")
+    };
+
+    let r = CornerRadius::same(RADIUS_CONTROL);
+    let sense = if push_to_talk {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+
+    let green_hover = Color32::from_rgb(0x5B, 0xD1, 0x99);
+    let green_active = Color32::from_rgb(0x3D, 0xAB, 0x77);
+    let resp = ui
+        .scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            if live {
+                w.inactive.bg_fill = LIVE_GREEN;
+                w.inactive.weak_bg_fill = LIVE_GREEN;
+                w.inactive.bg_stroke = Stroke::new(1.0_f32, LIVE_GREEN);
+                w.inactive.fg_stroke = Stroke::new(1.0_f32, PRIMARY_INK);
+                w.inactive.corner_radius = r;
+
+                w.hovered.bg_fill = green_hover;
+                w.hovered.weak_bg_fill = green_hover;
+                w.hovered.bg_stroke = Stroke::new(1.0_f32, green_hover);
+                w.hovered.fg_stroke = Stroke::new(1.0_f32, PRIMARY_INK);
+                w.hovered.corner_radius = r;
+
+                w.active.bg_fill = green_active;
+                w.active.weak_bg_fill = green_active;
+                w.active.bg_stroke = Stroke::new(1.0_f32, green_active);
+                w.active.fg_stroke = Stroke::new(1.0_f32, PRIMARY_INK);
+                w.active.corner_radius = r;
+
+                ui.add_sized(
+                    vec2(width, 32.0),
+                    Button::new(RichText::new(label).color(PRIMARY_INK).size(12.5).strong())
+                        .corner_radius(r)
+                        .sense(sense),
+                )
+            } else {
+                ui.add_sized(
+                    vec2(width, 32.0),
+                    Button::new(RichText::new(label).color(TEXT_PRIMARY).size(12.5).strong())
+                        .fill(BG_RAISED)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+                        .corner_radius(r)
+                        .sense(sense),
+                )
+            }
+        })
+        .inner
+        .on_hover_text(tip);
+
+    let clicked_toggle = !push_to_talk && resp.clicked();
+    let ptt_held = push_to_talk && (resp.is_pointer_button_down_on() || resp.dragged());
+    (clicked_toggle, ptt_held)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyRowAction {
+    None,
+    StartRecord,
+    Clear,
+}
+
+/// Compact hotkey binding row with live status dot, record button, and clear button.
+pub fn hotkey_row(
+    ui: &mut Ui,
+    label: &str,
+    binding: Option<&HotkeyBinding>,
+    is_recording: bool,
+    active: bool,
+    error: Option<&str>,
+) -> HotkeyRowAction {
+    let mut action = HotkeyRowAction::None;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let dot_color = if error.is_some() {
+            ALERT_RED
+        } else if active {
+            LIVE_GREEN
+        } else {
+            TEXT_MUTED
+        };
+        let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
+        ui.painter()
+            .circle_filled(dot_rect.center(), 3.0, dot_color);
+
+        ui.label(RichText::new(label).color(TEXT_SECONDARY).size(12.0));
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if binding.is_some() && !is_recording {
+                if ui
+                    .add(
+                        Button::new(RichText::new("×").color(TEXT_MUTED).size(13.0))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(vec2(20.0, 22.0)),
+                    )
+                    .on_hover_text("Clear hotkey")
+                    .clicked()
+                {
+                    action = HotkeyRowAction::Clear;
+                }
+            }
+
+            let btn_text = if is_recording {
+                "Press key…".to_string()
+            } else {
+                binding
+                    .map(|b| b.display_label())
+                    .unwrap_or_else(|| "Unbound".to_string())
+            };
+            let stroke = if is_recording {
+                Stroke::new(1.0_f32, ACCENT)
+            } else {
+                Stroke::new(1.0_f32, HAIRLINE_STRONG)
+            };
+            let fg = if is_recording {
+                ACCENT
+            } else if binding.is_some() {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            };
+            let resp = ui.add(
+                Button::new(RichText::new(btn_text).font(FontId::monospace(10.5)).color(fg))
+                    .fill(BG_RAISED)
+                    .stroke(stroke)
+                    .corner_radius(CornerRadius::same(RADIUS_KEYCAP))
+                    .min_size(vec2(76.0, 22.0)),
+            );
+            let resp = if let Some(err) = error {
+                resp.on_hover_text(err)
+            } else {
+                resp.on_hover_text("Click to record global hotkey (Esc to cancel)")
+            };
+            if resp.clicked() {
+                action = HotkeyRowAction::StartRecord;
+            }
+        });
+    });
+
+    if let Some(err) = error {
+        ui.label(RichText::new(err).color(ALERT_RED).size(10.5));
+    }
+
+    action
+}
+
+/// Captures the next non-modifier key pressed in `egui` (using `physical_key` when available
+/// so hotkey capture works identically on Persian and English keyboard layouts).
+/// Returns `Some(None)` if cancelled with Escape, `Some(Some(binding))` if captured, or `None` while waiting.
+pub fn capture_egui_hotkey(ctx: &egui::Context) -> Option<Option<HotkeyBinding>> {
+    ctx.input(|i| {
+        for ev in &i.events {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            } = ev
+            {
+                if *key == egui::Key::Escape {
+                    return Some(None);
+                }
+                let src_key = physical_key.unwrap_or(*key);
+                if let Some(name) = egui_key_to_name(src_key) {
+                    return Some(Some(HotkeyBinding {
+                        ctrl: modifiers.ctrl || modifiers.command,
+                        alt: modifiers.alt,
+                        shift: modifiers.shift,
+                        key: name.to_string(),
+                    }));
+                }
+            }
+        }
+        None
+    })
+}
+
+fn egui_key_to_name(key: egui::Key) -> Option<&'static str> {
+    use egui::Key;
+    let name = match key {
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        Key::A => "A",
+        Key::B => "B",
+        Key::C => "C",
+        Key::D => "D",
+        Key::E => "E",
+        Key::F => "F",
+        Key::G => "G",
+        Key::H => "H",
+        Key::I => "I",
+        Key::J => "J",
+        Key::K => "K",
+        Key::L => "L",
+        Key::M => "M",
+        Key::N => "N",
+        Key::O => "O",
+        Key::P => "P",
+        Key::Q => "Q",
+        Key::R => "R",
+        Key::S => "S",
+        Key::T => "T",
+        Key::U => "U",
+        Key::V => "V",
+        Key::W => "W",
+        Key::X => "X",
+        Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::Space => "Space",
+        Key::Insert => "Insert",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "PageUp",
+        Key::PageDown => "PageDown",
+        Key::Backtick => "Backquote",
+        Key::Minus => "Minus",
+        Key::Equals => "Equals",
+        Key::OpenBracket => "LeftBracket",
+        Key::CloseBracket => "RightBracket",
+        Key::Backslash => "Backslash",
+        Key::Semicolon => "Semicolon",
+        Key::Quote => "Quote",
+        Key::Comma => "Comma",
+        Key::Period => "Period",
+        Key::Slash => "Slash",
+        _ => return None,
+    };
+    Some(name)
 }

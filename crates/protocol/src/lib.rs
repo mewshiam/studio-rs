@@ -15,6 +15,108 @@ pub enum WindowOrigin {
     RemoteOperator,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextAlign {
+    #[default]
+    Auto,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub key: String,
+}
+
+impl HotkeyBinding {
+    pub fn clean_feed_default() -> Self {
+        Self {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "F9".to_string(),
+        }
+    }
+
+    pub fn talkback_default() -> Self {
+        Self {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "F8".to_string(),
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::with_capacity(4);
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        parts.push(self.key.as_str());
+        parts.join("+")
+    }
+
+    pub fn to_win32_vk(&self) -> Option<u32> {
+        let k = self.key.as_str();
+        if let Some(rest) = k.strip_prefix('F') {
+            if let Ok(n) = rest.parse::<u32>() {
+                if (1..=12).contains(&n) {
+                    return Some(0x70 + (n - 1));
+                }
+            }
+        }
+        if let Some(rest) = k.strip_prefix("Numpad") {
+            if rest.len() == 1 {
+                let b = rest.as_bytes()[0];
+                if b.is_ascii_digit() {
+                    return Some(0x60 + (b - b'0') as u32);
+                }
+            }
+        }
+        if k.len() == 1 {
+            let b = k.as_bytes()[0].to_ascii_uppercase();
+            if b.is_ascii_uppercase() {
+                return Some(b as u32);
+            }
+            if b.is_ascii_digit() {
+                return Some(b as u32);
+            }
+        }
+        match k {
+            "Space" => Some(0x20),
+            "Pause" => Some(0x13),
+            "ScrollLock" => Some(0x91),
+            "Insert" => Some(0x2D),
+            "Home" => Some(0x24),
+            "End" => Some(0x23),
+            "PageUp" => Some(0x21),
+            "PageDown" => Some(0x22),
+            "Backquote" => Some(0xC0),
+            "Minus" => Some(0xBD),
+            "Equals" => Some(0xBB),
+            "LeftBracket" => Some(0xDB),
+            "RightBracket" => Some(0xDD),
+            "Backslash" => Some(0xDC),
+            "Semicolon" => Some(0xBA),
+            "Quote" => Some(0xDE),
+            "Comma" => Some(0xBC),
+            "Period" => Some(0xBE),
+            "Slash" => Some(0xBF),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum OverlayKind {
     Text {
@@ -23,6 +125,7 @@ pub enum OverlayKind {
         text_color: [u8; 4],
         bg_color: [u8; 4],
         padding: f32,
+        align: TextAlign,
     },
     Image {
         name: String,
@@ -151,6 +254,14 @@ pub struct NodeStateSnapshot {
     pub audio_muted: bool,
     pub audio_peak_level: f32,
 
+    pub talkback_input: Option<String>,
+    pub talkback_enabled: bool,
+    pub talkback_push_to_talk: bool,
+    pub talkback_live: bool,
+    pub talkback_gain: f32,
+    pub talkback_ducking: f32,
+    pub talkback_peak_level: f32,
+
     pub monitors: Vec<MonitorInfo>,
     pub projector_monitor_index: usize,
     pub projector_enabled: bool,
@@ -177,6 +288,14 @@ pub enum ClientMessage {
         gain: f32,
         muted: bool,
     },
+    SetTalkbackConfig {
+        input: Option<String>,
+        enabled: bool,
+        push_to_talk: bool,
+        gain: f32,
+        ducking: f32,
+    },
+    SetTalkbackPtt(bool),
     SetProjector {
         enabled: bool,
         monitor_index: usize,
@@ -309,6 +428,14 @@ mod tests {
             gain: 1.25,
             muted: false,
         });
+        roundtrip_client(ClientMessage::SetTalkbackConfig {
+            input: Some("USB Mic".into()),
+            enabled: true,
+            push_to_talk: false,
+            gain: 1.1,
+            ducking: 0.5,
+        });
+        roundtrip_client(ClientMessage::SetTalkbackPtt(true));
         roundtrip_client(ClientMessage::SetProjector {
             enabled: true,
             monitor_index: 1,
@@ -325,6 +452,7 @@ mod tests {
                 text_color: [255, 255, 255, 255],
                 bg_color: [10, 12, 18, 200],
                 padding: 12.0,
+                align: TextAlign::Auto,
             },
             transform: OverlayTransform::default(),
         }));
@@ -345,6 +473,51 @@ mod tests {
         });
         roundtrip_client(ClientMessage::RefreshDevices);
         roundtrip_client(ClientMessage::Ping(999));
+    }
+
+    #[test]
+    fn hotkey_binding_labels_and_vk() {
+        let cf = HotkeyBinding::clean_feed_default();
+        assert_eq!(cf.display_label(), "F9");
+        assert_eq!(cf.to_win32_vk(), Some(0x78));
+
+        let tb = HotkeyBinding::talkback_default();
+        assert_eq!(tb.display_label(), "F8");
+        assert_eq!(tb.to_win32_vk(), Some(0x77));
+
+        let combo = HotkeyBinding {
+            ctrl: true,
+            alt: false,
+            shift: true,
+            key: "C".into(),
+        };
+        assert_eq!(combo.display_label(), "Ctrl+Shift+C");
+        assert_eq!(combo.to_win32_vk(), Some(b'C' as u32));
+
+        let num = HotkeyBinding {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            key: "Numpad5".into(),
+        };
+        assert_eq!(num.display_label(), "Alt+Numpad5");
+        assert_eq!(num.to_win32_vk(), Some(0x65));
+
+        let space = HotkeyBinding {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "Space".into(),
+        };
+        assert_eq!(space.to_win32_vk(), Some(0x20));
+
+        let bad = HotkeyBinding {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "F13".into(),
+        };
+        assert_eq!(bad.to_win32_vk(), None);
     }
 
     #[test]

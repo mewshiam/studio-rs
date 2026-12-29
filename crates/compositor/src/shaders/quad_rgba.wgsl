@@ -4,9 +4,9 @@ struct QuadUniform {
     // u0, v0, u1, v1
     uv_crop: vec4<f32>,
     opacity: f32,
+    supersample: f32,
     _pad0: f32,
     _pad1: f32,
-    _pad2: f32,
 };
 
 @group(0) @binding(0) var<uniform> u_quad: QuadUniform;
@@ -41,6 +41,22 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let color = textureSample(t_rgba, s_linear, in.uv);
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    var color: vec4<f32>;
+    if (u_quad.supersample > 0.5) {
+        let o0 = 0.125 * dx + 0.375 * dy;
+        let o1 = -0.125 * dx - 0.375 * dy;
+        let o2 = 0.375 * dx - 0.125 * dy;
+        let o3 = -0.375 * dx + 0.125 * dy;
+        color = (
+            textureSampleLevel(t_rgba, s_linear, in.uv + o0, 0.0) +
+            textureSampleLevel(t_rgba, s_linear, in.uv + o1, 0.0) +
+            textureSampleLevel(t_rgba, s_linear, in.uv + o2, 0.0) +
+            textureSampleLevel(t_rgba, s_linear, in.uv + o3, 0.0)
+        ) * 0.25;
+    } else {
+        color = textureSampleLevel(t_rgba, s_linear, in.uv, 0.0);
+    }
     return vec4<f32>(color.rgb, color.a * u_quad.opacity);
 }

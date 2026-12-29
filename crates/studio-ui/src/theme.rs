@@ -127,20 +127,51 @@ pub fn apply_studio_theme(ctx: &Context) {
 fn install_system_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
 
-    let mut prop_inserted = Vec::new();
+    let mut has_segoe = false;
+    let mut has_tahoma = false;
+    let mut has_arial = false;
+    let mut has_dejavu = false;
+
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
         fonts
             .font_data
             .insert("segoe_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        prop_inserted.push("segoe_ui".to_owned());
+        has_segoe = true;
     }
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\tahoma.ttf") {
         fonts
             .font_data
             .insert("tahoma".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        prop_inserted.push("tahoma".to_owned());
+        has_tahoma = true;
+    }
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\arial.ttf") {
+        fonts
+            .font_data
+            .insert("arial".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        has_arial = true;
+    }
+    if !has_tahoma && !has_arial {
+        if let Ok(bytes) = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") {
+            fonts
+                .font_data
+                .insert("dejavu_sans".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            has_dejavu = true;
+        }
     }
 
+    let mut prop_inserted = Vec::new();
+    if has_segoe {
+        prop_inserted.push("segoe_ui".to_owned());
+    }
+    if has_tahoma {
+        prop_inserted.push("tahoma".to_owned());
+    }
+    if has_arial {
+        prop_inserted.push("arial".to_owned());
+    }
+    if has_dejavu {
+        prop_inserted.push("dejavu_sans".to_owned());
+    }
     if !prop_inserted.is_empty() {
         if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
             for name in prop_inserted.into_iter().rev() {
@@ -157,6 +188,42 @@ fn install_system_fonts(ctx: &Context) {
             list.insert(0, "consolas".to_owned());
         }
     }
+    if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
+        if has_tahoma {
+            list.push("tahoma".to_owned());
+        }
+        if has_arial {
+            list.push("arial".to_owned());
+        }
+        if has_dejavu {
+            list.push("dejavu_sans".to_owned());
+        }
+    }
+
+    let mut persian_chain = Vec::new();
+    if has_tahoma {
+        persian_chain.push("tahoma".to_owned());
+    }
+    if has_arial {
+        persian_chain.push("arial".to_owned());
+    }
+    if has_segoe {
+        persian_chain.push("segoe_ui".to_owned());
+    }
+    if has_dejavu {
+        persian_chain.push("dejavu_sans".to_owned());
+    }
+    // Always append default proportional fallback so Latin symbols never disappear.
+    if let Some(default_prop) = fonts.families.get(&FontFamily::Proportional) {
+        for name in default_prop {
+            if !persian_chain.contains(name) {
+                persian_chain.push(name.clone());
+            }
+        }
+    }
+    fonts
+        .families
+        .insert(crate::rtl::persian_font_family(), persian_chain);
 
     ctx.set_fonts(fonts);
 }

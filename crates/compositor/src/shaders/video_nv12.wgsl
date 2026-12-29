@@ -4,9 +4,9 @@ struct QuadUniform {
     // u0, v0, u1, v1
     uv_crop: vec4<f32>,
     opacity: f32,
+    supersample: f32,
     _pad0: f32,
     _pad1: f32,
-    _pad2: f32,
 };
 
 @group(0) @binding(0) var<uniform> u_quad: QuadUniform;
@@ -40,10 +40,9 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     return out;
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let y_raw = textureSample(t_y, s_linear, in.uv).r;
-    let uv_raw = textureSample(t_uv, s_linear, in.uv).rg;
+fn sample_nv12(uv: vec2<f32>) -> vec3<f32> {
+    let y_raw = textureSampleLevel(t_y, s_linear, uv, 0.0).r;
+    let uv_raw = textureSampleLevel(t_uv, s_linear, uv, 0.0).rg;
 
     // BT.709 limited-range NV12 -> RGB
     let y = max(0.0, (y_raw - 16.0 / 255.0) * (255.0 / 219.0));
@@ -54,6 +53,27 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let g = y - 0.1873 * u - 0.4681 * v;
     let b = y + 1.8556 * u;
 
-    let rgb = clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let dx = dpdx(in.uv);
+    let dy = dpdy(in.uv);
+    var rgb: vec3<f32>;
+    if (u_quad.supersample > 0.5) {
+        let o0 = 0.125 * dx + 0.375 * dy;
+        let o1 = -0.125 * dx - 0.375 * dy;
+        let o2 = 0.375 * dx - 0.125 * dy;
+        let o3 = -0.375 * dx + 0.125 * dy;
+        rgb = (
+            sample_nv12(in.uv + o0) +
+            sample_nv12(in.uv + o1) +
+            sample_nv12(in.uv + o2) +
+            sample_nv12(in.uv + o3)
+        ) * 0.25;
+    } else {
+        rgb = sample_nv12(in.uv);
+    }
     return vec4<f32>(rgb, u_quad.opacity);
 }

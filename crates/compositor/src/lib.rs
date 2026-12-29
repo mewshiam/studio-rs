@@ -15,7 +15,8 @@ struct QuadUniform {
     rect: [f32; 4],
     uv_crop: [f32; 4],
     opacity: f32,
-    _pad: [f32; 3],
+    supersample: f32,
+    _pad: [f32; 2],
 }
 
 struct GpuOverlay {
@@ -120,7 +121,8 @@ impl Compositor {
             rect: [0.0, 0.0, 1.0, 1.0],
             uv_crop: [0.0, 0.0, 1.0, 1.0],
             opacity: 1.0,
-            _pad: [0.0; 3],
+            supersample: 0.0,
+            _pad: [0.0; 2],
         };
         let nv12_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("nv12-uniform"),
@@ -346,7 +348,8 @@ impl Compositor {
                 rect: [0.0, 0.0, 0.2, 0.2],
                 uv_crop: [0.0, 0.0, 1.0, 1.0],
                 opacity: 1.0,
-                _pad: [0.0; 3],
+                supersample: 0.0,
+                _pad: [0.0; 2],
             };
             let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("overlay-uniform"),
@@ -411,14 +414,22 @@ impl Compositor {
                 text_color,
                 bg_color,
                 padding,
+                align,
             } = &spec.kind
             {
+                let t = spec.transform.clone().clamped();
+                let box_w = (((t.width * 1920.0).round() as u32) / 4 * 4).clamp(64, 2048);
+                let box_h = (((t.height * 1080.0).round() as u32) / 4 * 4).clamp(32, 2048);
+
                 let mut h = DefaultHasher::new();
                 content.hash(&mut h);
                 font_size.to_bits().hash(&mut h);
                 text_color.hash(&mut h);
                 bg_color.hash(&mut h);
                 padding.to_bits().hash(&mut h);
+                std::mem::discriminant(align).hash(&mut h);
+                box_w.hash(&mut h);
+                box_h.hash(&mut h);
                 let hash = h.finish();
 
                 let already_fresh = self
@@ -433,7 +444,9 @@ impl Compositor {
                         *text_color,
                         *bg_color,
                         *padding,
-                        1280.0,
+                        *align,
+                        box_w,
+                        box_h,
                     );
                     self.upload_overlay_rgba(device, queue, spec.id, w, h, &rgba);
                     if let Some(ov) = self.overlays.get_mut(&spec.id) {
@@ -473,11 +486,21 @@ impl Compositor {
             [0.0, 0.0, 1.0, 1.0]
         };
 
+        let video_supersample = if self.video_width as f32
+            > (target_size.0 as f32 * video_rect[2]) * 1.05
+            || self.video_height as f32 > (target_size.1 as f32 * video_rect[3]) * 1.05
+        {
+            1.0
+        } else {
+            0.0
+        };
+
         let video_uniform = QuadUniform {
             rect: video_rect,
             uv_crop: [0.0, 0.0, 1.0, 1.0],
             opacity: 1.0,
-            _pad: [0.0; 3],
+            supersample: video_supersample,
+            _pad: [0.0; 2],
         };
         if self.has_video {
             match self.video_format {
@@ -511,11 +534,19 @@ impl Compositor {
         for spec in &sorted {
             if let Some(ov) = self.overlays.get(&spec.id) {
                 let t = spec.transform.clone().clamped();
+                let ov_supersample = if (ov.width as f32) > (target_size.0 as f32 * t.width) * 1.05
+                    || (ov.height as f32) > (target_size.1 as f32 * t.height) * 1.05
+                {
+                    1.0
+                } else {
+                    0.0
+                };
                 let u = QuadUniform {
                     rect: [t.x, t.y, t.width, t.height],
                     uv_crop: [t.crop[0], t.crop[1], 1.0 - t.crop[2], 1.0 - t.crop[3]],
                     opacity: t.opacity,
-                    _pad: [0.0; 3],
+                    supersample: ov_supersample,
+                    _pad: [0.0; 2],
                 };
                 queue.write_buffer(&ov.uniform_buffer, 0, bytemuck::bytes_of(&u));
             }
@@ -568,6 +599,48 @@ impl Compositor {
                     pass.draw(0..6, 0..1);
                 }
             }
+        }
+    }
+}
+
+/// Dedicated physical-pixel render target for the Display 1 local program monitor
+/// (zero staging readback buffers; displayed 1:1 with Nearest filtering in egui).
+pub struct LocalMonitorTarget {
+    pub width: u32,
+    pub height: u32,
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+}
+
+impl LocalMonitorTarget {
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let w = width.clamp(1, 3840);
+        let h = height.clamp(1, 2160);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("local-monitor-tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            width: w,
+            height: h,
+            texture,
+            view,
         }
     }
 }

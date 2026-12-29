@@ -3,32 +3,48 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use capture_win::hotkey::{GlobalHotkeyManager, HotkeyAction};
 use capture_win::window_capture::{capture_window_rgba, downscale_rgba, enumerate_windows};
 use eframe::egui;
 use image::ImageEncoder;
 use net_transport::client::{ConnectionStatus, OperatorClient};
 use protocol::{
-    ClientMessage, NodeStateSnapshot, OverlayId, OverlayKind, OverlaySpec, OverlayTransform,
-    WindowInfo, WindowOrigin, DEFAULT_PORT,
+    ClientMessage, HotkeyBinding, NodeStateSnapshot, OverlayId, OverlayKind, OverlaySpec,
+    OverlayTransform, TextAlign, WindowInfo, WindowOrigin, DEFAULT_PORT,
 };
 use serde::{Deserialize, Serialize};
 use studio_ui::canvas::{draw_program_monitor, ActiveDrag, MonitorTelemetryBar};
+use studio_ui::rtl;
 use studio_ui::theme::{
     apply_studio_theme, bar_divider, left_sidebar_frame, monitor_frame, paint_bottom_hairline,
     paint_left_hairline, paint_right_hairline, right_sidebar_frame, top_bar_frame, TEXT_MUTED,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use studio_ui::widgets::{
-    bypass_button, equal_action_row, layer_row, overlay_inspector, overlay_kind_tag,
-    primary_button, secondary_button, secondary_button_full, section_card, tally_badge, vu_meter,
-    LayerRowAction, TallyState,
+    bypass_button, capture_egui_hotkey, equal_action_row, hotkey_row, layer_row, overlay_inspector,
+    overlay_kind_tag, primary_button, secondary_button, secondary_button_full, section_card,
+    talkback_button, tally_badge, vu_meter, HotkeyRowAction, LayerRowAction, TallyState,
 };
 use uuid::Uuid;
+
+fn default_clean_feed_hotkey() -> Option<HotkeyBinding> {
+    Some(HotkeyBinding::clean_feed_default())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeySlot {
+    CleanFeed,
+    Talkback,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OperatorConfig {
     server_addr: String,
     token: String,
+    #[serde(default = "default_clean_feed_hotkey")]
+    clean_feed_hotkey: Option<HotkeyBinding>,
+    #[serde(default)]
+    talkback_hotkey: Option<HotkeyBinding>,
 }
 
 impl Default for OperatorConfig {
@@ -36,6 +52,8 @@ impl Default for OperatorConfig {
         Self {
             server_addr: format!("127.0.0.1:{DEFAULT_PORT}"),
             token: String::new(),
+            clean_feed_hotkey: default_clean_feed_hotkey(),
+            talkback_hotkey: None,
         }
     }
 }
@@ -62,6 +80,11 @@ struct SharedWindowJob {
 struct OperatorApp {
     server_addr: String,
     token: String,
+    config: OperatorConfig,
+    hotkeys: GlobalHotkeyManager,
+    recording_hotkey: Option<HotkeySlot>,
+    ui_ptt_held: bool,
+    hotkey_ptt_held: bool,
     client: Option<Arc<OperatorClient>>,
 
     remote_state: NodeStateSnapshot,
@@ -91,11 +114,23 @@ impl OperatorApp {
         apply_studio_theme(&cc.egui_ctx);
 
         let cfg = OperatorConfig::load();
+        let wake_ctx = cc.egui_ctx.clone();
+        let hotkeys = GlobalHotkeyManager::new(
+            cfg.clean_feed_hotkey.clone(),
+            cfg.talkback_hotkey.clone(),
+            false,
+            Some(Arc::new(move || wake_ctx.request_repaint())),
+        );
         let (shared_frame_tx, shared_frame_rx) = std::sync::mpsc::sync_channel(8);
 
         Self {
-            server_addr: cfg.server_addr,
-            token: cfg.token,
+            server_addr: cfg.server_addr.clone(),
+            token: cfg.token.clone(),
+            config: cfg,
+            hotkeys,
+            recording_hotkey: None,
+            ui_ptt_held: false,
+            hotkey_ptt_held: false,
             client: None,
             remote_state: NodeStateSnapshot::default(),
             local_overlays_draft: Vec::new(),
@@ -117,15 +152,26 @@ impl OperatorApp {
         }
     }
 
+    fn sync_hotkeys(&self) {
+        self.hotkeys.update(
+            self.config.clean_feed_hotkey.clone(),
+            self.config.talkback_hotkey.clone(),
+            self.remote_state.talkback_push_to_talk,
+            self.recording_hotkey.is_some(),
+        );
+    }
+
+    fn save_config(&mut self) {
+        self.config.server_addr = self.server_addr.trim().to_string();
+        self.config.token = self.token.trim().to_string();
+        self.config.save();
+    }
+
     fn connect(&mut self) {
         self.disconnect();
         let addr = self.server_addr.trim().to_string();
         let tok = self.token.trim().to_string();
-        OperatorConfig {
-            server_addr: addr.clone(),
-            token: tok.clone(),
-        }
-        .save();
+        self.save_config();
 
         match OperatorClient::connect(addr.clone(), tok, "Operator Desk".into()) {
             Ok(c) => {
@@ -147,6 +193,8 @@ impl OperatorApp {
                 owned.disconnect();
             }
         }
+        self.ui_ptt_held = false;
+        self.hotkey_ptt_held = false;
         self.preview_tex = None;
         self.last_preview_seq = 0;
         self.status_msg = "Disconnected".into();
@@ -169,6 +217,7 @@ impl OperatorApp {
                 text_color: [255, 255, 255, 255],
                 bg_color: [14, 18, 28, 215],
                 padding: 16.0,
+                align: TextAlign::Auto,
             },
             transform: OverlayTransform {
                 x: 0.08,
@@ -337,6 +386,8 @@ impl OperatorApp {
         };
 
         if let Some(snap) = client.latest_state() {
+            let ptt_mode_changed =
+                snap.talkback_push_to_talk != self.remote_state.talkback_push_to_talk;
             // Avoid overwriting active drag/typing state every tick
             if self.drag_state.is_none() && self.last_state_sync.elapsed() > Duration::from_millis(250)
             {
@@ -346,6 +397,9 @@ impl OperatorApp {
                 self.last_state_sync = Instant::now();
             }
             self.remote_state = snap;
+            if ptt_mode_changed {
+                self.sync_hotkeys();
+            }
         }
 
         if let Some(pkt) = client.take_preview_if_newer(self.last_preview_seq) {
@@ -392,7 +446,67 @@ impl eframe::App for OperatorApp {
         let connected = matches!(conn_status, ConnectionStatus::Connected);
         let rtt = self.client.as_ref().map(|c| c.rtt_ms()).unwrap_or(0.0);
 
-        if !ctx.wants_keyboard_input() {
+        // Process system-wide global hotkeys (works even when unfocused or minimized)
+        while let Some(action) = self.hotkeys.try_recv() {
+            match action {
+                HotkeyAction::ToggleCleanFeed => {
+                    if connected {
+                        self.send(ClientMessage::SetCleanFeedBypass(
+                            !self.remote_state.clean_feed_bypass,
+                        ));
+                    }
+                }
+                HotkeyAction::ToggleTalkback => {
+                    if connected
+                        && !self.remote_state.talkback_push_to_talk
+                        && self.remote_state.talkback_input.is_some()
+                    {
+                        self.send(ClientMessage::SetTalkbackConfig {
+                            input: self.remote_state.talkback_input.clone(),
+                            enabled: !self.remote_state.talkback_enabled,
+                            push_to_talk: false,
+                            gain: self.remote_state.talkback_gain,
+                            ducking: self.remote_state.talkback_ducking,
+                        });
+                    }
+                }
+                HotkeyAction::TalkbackPttChanged(held) => {
+                    self.hotkey_ptt_held = held;
+                    if connected {
+                        self.send(ClientMessage::SetTalkbackPtt(
+                            self.ui_ptt_held || self.hotkey_ptt_held,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let cf_hk_label = self
+            .config
+            .clean_feed_hotkey
+            .as_ref()
+            .map(|b| b.display_label())
+            .unwrap_or_default();
+        let tb_hk_label = self
+            .config
+            .talkback_hotkey
+            .as_ref()
+            .map(|b| b.display_label())
+            .unwrap_or_default();
+
+        if let Some(slot) = self.recording_hotkey {
+            if let Some(captured) = capture_egui_hotkey(ctx) {
+                if let Some(binding) = captured {
+                    match slot {
+                        HotkeySlot::CleanFeed => self.config.clean_feed_hotkey = Some(binding),
+                        HotkeySlot::Talkback => self.config.talkback_hotkey = Some(binding),
+                    }
+                    self.save_config();
+                }
+                self.recording_hotkey = None;
+                self.sync_hotkeys();
+            }
+        } else if !ctx.wants_keyboard_input() {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
                 self.paste_clipboard_image();
             }
@@ -464,7 +578,7 @@ impl eframe::App for OperatorApp {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if connected {
                             let bypass = self.remote_state.clean_feed_bypass;
-                            if bypass_button(ui, bypass).clicked() {
+                            if bypass_button(ui, bypass, &cf_hk_label).clicked() {
                                 self.send(ClientMessage::SetCleanFeedBypass(!bypass));
                             }
                         }
@@ -581,8 +695,12 @@ impl eframe::App for OperatorApp {
                                 .show_ui(ui, |ui| {
                                     let wins = self.local_windows.clone();
                                     for w in &wins {
+                                        let label = truncate_label(&w.title, 34);
                                         if ui
-                                            .selectable_label(false, truncate_label(&w.title, 34))
+                                            .selectable_label(
+                                                false,
+                                                rtl::ui_rich_text(&label, 12.0, TEXT_PRIMARY),
+                                            )
                                             .clicked()
                                         {
                                             self.start_remote_window_share(w);
@@ -603,8 +721,12 @@ impl eframe::App for OperatorApp {
                                 .show_ui(ui, |ui| {
                                     let wins = self.remote_state.local_windows.clone();
                                     for w in &wins {
+                                        let label = truncate_label(&w.title, 34);
                                         if ui
-                                            .selectable_label(false, truncate_label(&w.title, 34))
+                                            .selectable_label(
+                                                false,
+                                                rtl::ui_rich_text(&label, 12.0, TEXT_PRIMARY),
+                                            )
                                             .clicked()
                                         {
                                             let id = Uuid::new_v4();
@@ -841,6 +963,144 @@ impl eframe::App for OperatorApp {
 
                     ui.add_space(10.0);
 
+                    let mut tb_in = self.remote_state.talkback_input.clone();
+                    let mut tb_enabled = self.remote_state.talkback_enabled;
+                    let mut tb_ptt = self.remote_state.talkback_push_to_talk;
+                    let tb_live = self.remote_state.talkback_live;
+                    let mut tb_gain = if connected {
+                        self.remote_state.talkback_gain
+                    } else {
+                        1.0
+                    };
+                    let mut tb_duck = if connected {
+                        self.remote_state.talkback_ducking
+                    } else {
+                        0.5
+                    };
+                    let tb_peak = self.remote_state.talkback_peak_level.clamp(0.0, 1.0);
+                    let mut tb_dirty = false;
+                    let mut new_ui_ptt = self.ui_ptt_held;
+
+                    let tb_badge = if tb_live {
+                        (TallyState::Live, "Live")
+                    } else if tb_in.is_some() && !tb_ptt && tb_enabled {
+                        (TallyState::Standby, "Armed")
+                    } else {
+                        (TallyState::Offline, "Off")
+                    };
+                    section_card(
+                        ui,
+                        "Talkback (Mic → User 1)",
+                        |ui| {
+                            tally_badge(ui, tb_badge.0, tb_badge.1);
+                        },
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(
+                                egui::RichText::new("Microphone")
+                                    .color(TEXT_MUTED)
+                                    .size(11.5),
+                            );
+                            egui::ComboBox::from_id_salt("r_tb_mic_in")
+                                .selected_text(tb_in.as_deref().unwrap_or("None"))
+                                .truncate()
+                                .width((ui.available_width() - 2.0).max(120.0))
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(tb_in.is_none(), "None").clicked() {
+                                        tb_in = None;
+                                        tb_enabled = false;
+                                        tb_dirty = true;
+                                    }
+                                    for d in &self.remote_state.audio_inputs {
+                                        if ui
+                                            .selectable_label(
+                                                tb_in.as_deref() == Some(&d.name),
+                                                &d.name,
+                                            )
+                                            .clicked()
+                                        {
+                                            tb_in = Some(d.name.clone());
+                                            tb_dirty = true;
+                                        }
+                                    }
+                                });
+
+                            if ui.checkbox(&mut tb_ptt, "Push-to-talk (hold)").changed() {
+                                tb_dirty = true;
+                            }
+
+                            ui.add_space(2.0);
+                            let full_w = ui.available_width();
+                            let (clicked_toggle, held_ptt) = talkback_button(
+                                ui,
+                                tb_live,
+                                tb_ptt,
+                                tb_enabled,
+                                &tb_hk_label,
+                                full_w,
+                            );
+                            if clicked_toggle {
+                                tb_enabled = !tb_enabled;
+                                tb_dirty = true;
+                            }
+                            new_ui_ptt = held_ptt;
+
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut tb_gain, 0.0..=2.0)
+                                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                        .text("Gain"),
+                                )
+                                .changed()
+                            {
+                                tb_dirty = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut tb_duck, 0.0..=1.0)
+                                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                        .text("Ducking"),
+                                )
+                                .changed()
+                            {
+                                tb_dirty = true;
+                            }
+                            ui.add_space(2.0);
+                            vu_meter(ui, tb_peak);
+                            if tb_in.is_some() {
+                                ui.label(
+                                    egui::RichText::new("One-way: no return audio to mic")
+                                        .color(TEXT_MUTED)
+                                        .size(10.5),
+                                );
+                            }
+                        },
+                    );
+
+                    if tb_dirty {
+                        if !tb_ptt || tb_in.is_none() {
+                            new_ui_ptt = false;
+                            self.hotkey_ptt_held = false;
+                        }
+                        self.send(ClientMessage::SetTalkbackConfig {
+                            input: tb_in,
+                            enabled: tb_enabled,
+                            push_to_talk: tb_ptt,
+                            gain: tb_gain,
+                            ducking: tb_duck,
+                        });
+                    }
+                    if new_ui_ptt != self.ui_ptt_held {
+                        self.ui_ptt_held = new_ui_ptt;
+                        if connected {
+                            self.send(ClientMessage::SetTalkbackPtt(
+                                self.ui_ptt_held || self.hotkey_ptt_held,
+                            ));
+                        }
+                    }
+
+                    ui.add_space(10.0);
+
                     let mut proj_idx = self.remote_state.projector_monitor_index;
                     let mut proj_on = self.remote_state.projector_enabled;
                     let mut proj_top = self.remote_state.projector_topmost;
@@ -917,6 +1177,62 @@ impl eframe::App for OperatorApp {
                     }); // end add_enabled_ui(connected)
 
                     ui.add_space(10.0);
+
+                    let hk_status = self.hotkeys.status();
+                    section_card(
+                        ui,
+                        "Global hotkeys",
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new("Win32")
+                                    .font(egui::FontId::monospace(10.5))
+                                    .color(TEXT_MUTED),
+                            );
+                        },
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            match hotkey_row(
+                                ui,
+                                "Clean feed",
+                                self.config.clean_feed_hotkey.as_ref(),
+                                self.recording_hotkey == Some(HotkeySlot::CleanFeed),
+                                hk_status.clean_feed_active,
+                                hk_status.clean_feed_error.as_deref(),
+                            ) {
+                                HotkeyRowAction::StartRecord => {
+                                    self.recording_hotkey = Some(HotkeySlot::CleanFeed);
+                                    self.sync_hotkeys();
+                                }
+                                HotkeyRowAction::Clear => {
+                                    self.config.clean_feed_hotkey = None;
+                                    self.save_config();
+                                    self.sync_hotkeys();
+                                }
+                                HotkeyRowAction::None => {}
+                            }
+                            match hotkey_row(
+                                ui,
+                                "Talkback",
+                                self.config.talkback_hotkey.as_ref(),
+                                self.recording_hotkey == Some(HotkeySlot::Talkback),
+                                hk_status.talkback_active,
+                                hk_status.talkback_error.as_deref(),
+                            ) {
+                                HotkeyRowAction::StartRecord => {
+                                    self.recording_hotkey = Some(HotkeySlot::Talkback);
+                                    self.sync_hotkeys();
+                                }
+                                HotkeyRowAction::Clear => {
+                                    self.config.talkback_hotkey = None;
+                                    self.save_config();
+                                    self.sync_hotkeys();
+                                }
+                                HotkeyRowAction::None => {}
+                            }
+                        },
+                    );
+
+                    ui.add_space(10.0);
                     ui.label(
                         egui::RichText::new(&self.status_msg)
                             .color(TEXT_SECONDARY)
@@ -932,6 +1248,11 @@ impl eframe::App for OperatorApp {
             .frame(monitor_frame())
             .show(ctx, |ui| {
                 let tel = &self.remote_state.telemetry;
+                let cap_ar = if tel.capture_width > 0 && tel.capture_height > 0 {
+                    tel.capture_width as f32 / tel.capture_height as f32
+                } else {
+                    16.0 / 9.0
+                };
                 let telemetry = MonitorTelemetryBar {
                     format_label: if tel.pixel_format.is_empty() {
                         "—"
@@ -946,11 +1267,12 @@ impl eframe::App for OperatorApp {
                     fps_label: format!("{:.0}/{:.0} fps", tel.capture_fps, self.preview_fps),
                     latency_label: format!("{rtt:.0} ms RTT"),
                     clean_feed_bypass: self.remote_state.clean_feed_bypass,
+                    clean_feed_hotkey_label: &cf_hk_label,
                 };
                 let outcome = draw_program_monitor(
                     ui,
                     self.preview_tex.as_ref().map(|t| t.id()),
-                    16.0 / 9.0,
+                    cap_ar,
                     &mut self.local_overlays_draft,
                     &mut self.selected_overlay,
                     &mut self.drag_state,
