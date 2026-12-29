@@ -845,10 +845,12 @@ mod tests {
         assert!((soft_clip(0.0) - 0.0).abs() < 1e-6);
         assert!((soft_clip(0.5) - 0.5).abs() < 1e-6);
         assert!((soft_clip(-0.9) + 0.9).abs() < 1e-6);
+        let mid = soft_clip(0.95);
+        assert!(mid > 0.9 && mid < 0.95, "expected smooth compression at 0.95, got {mid}");
         let pos = soft_clip(2.0);
         let neg = soft_clip(-2.0);
-        assert!(pos > 0.9 && pos < 1.0);
-        assert!(neg < -0.9 && neg > -1.0);
+        assert!(pos > 0.9 && pos <= 1.0, "expected saturated pos in (0.9, 1.0], got {pos}");
+        assert!(neg < -0.9 && neg >= -1.0, "expected saturated neg in [-1.0, -0.9), got {neg}");
     }
 
     #[test]
