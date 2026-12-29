@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="studio-rs banner">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B0B0C"/>
+      <stop offset="55%" stop-color="#121316"/>
+      <stop offset="100%" stop-color="#0E1117"/>
+    </linearGradient>
+    <linearGradient id="glowBlue" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.0"/>
+      <stop offset="50%" stop-color="#3B82F6" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#4CC38A" stop-opacity="0.0"/>
+    </linearGradient>
+    <radialGradient id="spot" cx="78%" cy="42%" r="36%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0B0B0C" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#FFFFFF" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Outer frame -->
+  <rect x="0" y="0" width="1200" height="320" rx="18" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1200" height="320" rx="18" fill="url(#grid)"/>
+  <rect x="0" y="0" width="1200" height="320" rx="18" fill="url(#spot)"/>
+  <rect x="1" y="1" width="1198" height="318" rx="17" fill="none" stroke="#2A2D34" stroke-width="1.5"/>
+
+  <!-- Subtle top broadcast accent line -->
+  <rect x="48" y="0" width="1104" height="2" fill="url(#glowBlue)"/>
+
+  <!-- Right-side stylized console VU + preview monitor card -->
+  <g transform="translate(836, 56)">
+    <rect x="0" y="0" width="308" height="208" rx="12" fill="#141415" stroke="#262930" stroke-width="1.2"/>
+    <!-- Top mini bar -->
+    <circle cx="18" cy="18" r="4.5" fill="#4CC38A"/>
+    <text x="30" y="22" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#9CA3AF" letter-spacing="0.8">ON AIR · 1080P60</text>
+    <rect x="242" y="10" width="52" height="16" rx="4" fill="#EF4444" fill-opacity="0.18" stroke="#EF4444" stroke-opacity="0.6" stroke-width="0.9"/>
+    <circle cx="252" cy="18" r="2.6" fill="#EF4444"/>
+    <text x="260" y="21.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#FCA5A5">REC</text>
+
+    <!-- Stylized monitor screen -->
+    <rect x="14" y="34" width="280" height="118" rx="6" fill="#0B0B0C" stroke="#2A2E37" stroke-width="1"/>
+    <!-- Color bars accent -->
+    <rect x="24" y="44" width="34" height="58" rx="2" fill="#E5E7EB" fill-opacity="0.16"/>
+    <rect x="61" y="44" width="34" height="58" rx="2" fill="#F59E0B" fill-opacity="0.22"/>
+    <rect x="98" y="44" width="34" height="58" rx="2" fill="#06B6D4" fill-opacity="0.22"/>
+    <rect x="135" y="44" width="34" height="58" rx="2" fill="#10B981" fill-opacity="0.24"/>
+    <rect x="172" y="44" width="34" height="58" rx="2" fill="#8B5CF6" fill-opacity="0.22"/>
+    <rect x="209" y="44" width="34" height="58" rx="2" fill="#EF4444" fill-opacity="0.22"/>
+    <rect x="246" y="44" width="38" height="58" rx="2" fill="#3B82F6" fill-opacity="0.26"/>
+
+    <!-- Stylized locked overlay box -->
+    <rect x="170" y="109" width="112" height="33" rx="4" fill="#181A1F" stroke="#F59E0B" stroke-width="1.1"/>
+    <rect x="180" y="121" width="9" height="7" rx="1.5" fill="#F59E0B"/>
+    <path d="M182 121 v-3 a2.5 2.5 0 0 1 5 0 v3" fill="none" stroke="#F59E0B" stroke-width="1.4"/>
+    <rect x="196" y="120" width="76" height="4" rx="2" fill="#E5E7EB" fill-opacity="0.65"/>
+    <rect x="196" y="129" width="52" height="3" rx="1.5" fill="#9CA3AF" fill-opacity="0.5"/>
+
+    <!-- Audio waveform bars -->
+    <g transform="translate(14, 164)">
+      <text x="0" y="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#6B7280">MIX</text>
+      <rect x="30" y="2" width="8" height="10" rx="2" fill="#4CC38A"/>
+      <rect x="42" y="2" width="8" height="10" rx="2" fill="#4CC38A"/>
+      <rect x="54" y="2" width="8" height="10" rx="2" fill="#4CC38A"/>
+      <rect x="66" y="2" width="8" height="10" rx="2" fill="#4CC38A"/>
+      <rect x="78" y="2" width="8" height="10" rx="2" fill="#4CC38A"/>
+      <rect x="90" y="2" width="8" height="10" rx="2" fill="#4CC38A"/>
+      <rect x="102" y="2" width="8" height="10" rx="2" fill="#4CC38A"/>
+      <rect x="114" y="2" width="8" height="10" rx="2" fill="#4CC38A"/>
+      <rect x="126" y="2" width="8" height="10" rx="2" fill="#4CC38A"/>
+      <rect x="138" y="2" width="8" height="10" rx="2" fill="#F59E0B"/>
+      <rect x="150" y="2" width="8" height="10" rx="2" fill="#F59E0B"/>
+      <rect x="162" y="2" width="8" height="10" rx="2" fill="#23262D"/>
+      <rect x="174" y="2" width="8" height="10" rx="2" fill="#23262D"/>
+      <rect x="186" y="2" width="8" height="10" rx="2" fill="#23262D"/>
+      <text x="206" y="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#4CC38A">WHISPER</text>
+      <rect x="30" y="19" width="250" height="3" rx="1.5" fill="#1E2026"/>
+      <rect x="30" y="19" width="164" height="3" rx="1.5" fill="#3B82F6"/>
+    </g>
+  </g>
+
+  <!-- Left-side brand block -->
+  <g transform="translate(64, 72)">
+    <!-- Tally chip -->
+    <rect x="0" y="0" width="194" height="26" rx="13" fill="#16181D" stroke="#2B2F38" stroke-width="1"/>
+    <circle cx="15" cy="13" r="4" fill="#4CC38A"/>
+    <text x="28" y="17" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#D1D5DB" letter-spacing="0.6">v0.4.0 · WINDOWS X64</text>
+
+    <!-- Main wordmark -->
+    <text x="0" y="92" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="68" font-weight="800" fill="#F9FAFB" letter-spacing="-1.8">studio<tspan fill="#3B82F6">-</tspan>rs</text>
+
+    <!-- Tagline -->
+    <text x="2" y="130" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="500" fill="#9CA3AF">Low-Latency Broadcast Capture · GPU Compositor · Clean Projector · Offline Whisper</text>
+
+    <!-- Pill badges -->
+    <g transform="translate(0, 158)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600">
+      <rect x="0" y="0" width="136" height="28" rx="6" fill="#181A20" stroke="#2D323E" stroke-width="1"/>
+      <text x="68" y="18" text-anchor="middle" fill="#E5E7EB">Pure Native Rust</text>
+
+      <rect x="146" y="0" width="102" height="28" rx="6" fill="#181A20" stroke="#2D323E" stroke-width="1"/>
+      <text x="197" y="18" text-anchor="middle" fill="#93C5FD">wgpu + egui</text>
+
+      <rect x="258" y="0" width="128" height="28" rx="6" fill="#181A20" stroke="#2D323E" stroke-width="1"/>
+      <text x="322" y="18" text-anchor="middle" fill="#86EFAC">CUDA + CPU</text>
+
+      <rect x="396" y="0" width="126" height="28" rx="6" fill="#181A20" stroke="#2D323E" stroke-width="1"/>
+      <text x="459" y="18" text-anchor="middle" fill="#FCD34D">Persian RTL</text>
+
+      <rect x="532" y="0" width="142" height="28" rx="6" fill="#181A20" stroke="#2D323E" stroke-width="1"/>
+      <text x="603" y="18" text-anchor="middle" fill="#FCA5A5">Raw Hot Record</text>
+    </g>
+  </g>
+</svg>

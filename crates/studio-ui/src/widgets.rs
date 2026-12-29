@@ -2,7 +2,7 @@ use egui::{
     pos2, vec2, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect,
     Response, RichText, Sense, Stroke, StrokeKind, Ui,
 };
-use protocol::{HotkeyBinding, OverlayKind, OverlaySpec, TextAlign};
+use protocol::{HotRecordState, HotkeyBinding, OverlayId, OverlayKind, OverlaySpec, TextAlign};
 
 use crate::rtl;
 use crate::theme::{
@@ -313,6 +313,7 @@ pub enum LayerRowAction {
     None,
     Select,
     ToggleVisible,
+    ToggleLock,
     Delete,
 }
 
@@ -325,12 +326,15 @@ pub fn overlay_kind_tag(kind: &OverlayKind) -> &'static str {
 }
 
 /// Consistent 30px overlay layer row with vector selection accent, mono type tag, safe truncation,
-/// scoped ON/OFF toggle, and non-overlapping delete button.
+/// scoped ON/OFF toggle, vector padlock toggle, and non-overlapping delete button.
+#[allow(clippy::too_many_arguments)]
 pub fn layer_row(
     ui: &mut Ui,
+    id: OverlayId,
     name: &str,
     kind_tag: &str,
     visible: bool,
+    locked: bool,
     selected: bool,
 ) -> LayerRowAction {
     let mut action = LayerRowAction::None;
@@ -353,12 +357,16 @@ pub fn layer_row(
             ui.set_max_width(inner_w);
             ui.set_min_height(22.0);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 5.0;
 
                 // Left accent bar when selected
                 if selected {
                     let (bar, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
-                    ui.painter().rect_filled(bar, CornerRadius::same(1), ACCENT);
+                    ui.painter().rect_filled(
+                        bar,
+                        CornerRadius::same(1),
+                        if locked { WARN_AMBER } else { ACCENT },
+                    );
                 }
 
                 // Scoped visibility toggle pill
@@ -411,9 +419,9 @@ pub fn layer_row(
                         .color(TEXT_MUTED),
                 );
 
-                // Strictly bounded middle label so long names never collide with the × button
-                let del_reserve = 26.0;
-                let max_name_w = (ui.available_width() - del_reserve).max(32.0);
+                // Strictly bounded middle label so long names never collide with lock / × buttons
+                let trailing_reserve = 48.0;
+                let max_name_w = (ui.available_width() - trailing_reserve).max(28.0);
                 let name_color = if !visible {
                     TEXT_MUTED
                 } else if selected {
@@ -431,15 +439,49 @@ pub fn layer_row(
                     action = LayerRowAction::Select;
                 }
 
-                // Right-aligned delete button
-                if ui
-                    .add(
-                        Button::new(RichText::new("×").color(TEXT_MUTED).size(14.0))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE)
-                            .min_size(vec2(20.0, 20.0)),
+                // Custom vector-painted padlock toggle button
+                let (lock_rect, lock_resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                let lock_tip = if locked {
+                    "Unlock layer (L)"
+                } else {
+                    "Lock layer (L)"
+                };
+                if lock_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(lock_rect, CornerRadius::same(4), BG_HOVER);
+                }
+                paint_padlock(ui.painter(), lock_rect.center(), locked);
+                if lock_resp.on_hover_text(lock_tip).clicked() {
+                    action = LayerRowAction::ToggleLock;
+                }
+
+                // Right-aligned delete button (disabled while locked)
+                let del_btn = ui.add_enabled(
+                    !locked,
+                    Button::new(
+                        RichText::new("×")
+                            .color(if locked {
+                                Color32::from_rgba_unmultiplied(
+                                    TEXT_MUTED.r(),
+                                    TEXT_MUTED.g(),
+                                    TEXT_MUTED.b(),
+                                    70,
+                                )
+                            } else {
+                                TEXT_MUTED
+                            })
+                            .size(14.0),
                     )
-                    .on_hover_text("Remove layer (Delete)")
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .min_size(vec2(20.0, 20.0)),
+                );
+                if del_btn
+                    .on_hover_text(if locked {
+                        "Unlock layer to delete"
+                    } else {
+                        "Remove layer (Delete)"
+                    })
                     .clicked()
                 {
                     action = LayerRowAction::Delete;
@@ -448,7 +490,11 @@ pub fn layer_row(
         })
         .response;
 
-    let bg_click = ui.interact(row_resp.rect, ui.make_persistent_id(("layer_row_bg", name, kind_tag)), Sense::click());
+    let bg_click = ui.interact(
+        row_resp.rect,
+        ui.make_persistent_id(("layer_row_bg", id)),
+        Sense::click(),
+    );
     if bg_click.clicked() && action == LayerRowAction::None {
         action = LayerRowAction::Select;
     }
@@ -465,11 +511,57 @@ pub fn layer_row(
     action
 }
 
+fn paint_padlock(painter: &egui::Painter, center: egui::Pos2, locked: bool) {
+    let color = if locked { WARN_AMBER } else { TEXT_MUTED };
+    let body = Rect::from_center_size(center + vec2(0.0, 2.0), vec2(9.0, 6.8));
+    if locked {
+        painter.rect_filled(body, CornerRadius::same(1), color);
+        // Closed shackle arch
+        let shackle = Rect::from_center_size(center + vec2(0.0, -2.6), vec2(5.4, 5.2));
+        painter.rect_stroke(
+            shackle,
+            CornerRadius::same(3),
+            Stroke::new(1.3_f32, color),
+            StrokeKind::Middle,
+        );
+        painter.circle_filled(body.center(), 1.0, BG_CHROME);
+    } else {
+        painter.rect_stroke(
+            body,
+            CornerRadius::same(1),
+            Stroke::new(1.1_f32, color),
+            StrokeKind::Inside,
+        );
+        // Open shackle shifted slightly up-left
+        let p0 = pos2(center.x - 2.6, center.y - 1.2);
+        let p1 = pos2(center.x - 2.6, center.y - 4.4);
+        let p2 = pos2(center.x + 1.8, center.y - 4.4);
+        painter.line_segment([p0, p1], Stroke::new(1.2_f32, color));
+        painter.line_segment([p1, p2], Stroke::new(1.2_f32, color));
+    }
+}
+
 /// Shared overlay inspector used by both `studio-node` and `operator-desk`.
 /// Designed cleanly for narrow ~236px inner card width with zero row collisions.
 pub fn overlay_inspector(ui: &mut Ui, ov: &mut OverlaySpec) -> bool {
     let mut changed = false;
 
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut ov.transform.locked, "Lock overlay")
+            .on_hover_text("Prevent moving, resizing, editing, or deleting this overlay (L)")
+            .changed()
+        {
+            changed = true;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            keycap(ui, "L");
+        });
+    });
+    ui.add_space(4.0);
+
+    let locked = ov.transform.locked;
+    ui.add_enabled_ui(!locked, |ui| {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Name").color(TEXT_MUTED).size(11.5));
         let w = ui.available_width().max(80.0);
@@ -745,6 +837,7 @@ pub fn overlay_inspector(ui: &mut Ui, ov: &mut OverlaySpec) -> bool {
             changed = true;
         }
     });
+    }); // end add_enabled_ui(!locked)
 
     changed
 }
@@ -1036,4 +1129,548 @@ fn egui_key_to_name(key: egui::Key) -> Option<&'static str> {
         _ => return None,
     };
     Some(name)
+}
+
+fn format_mm_ss(secs: f32) -> String {
+    let total = secs.max(0.0).floor() as u32;
+    let m = total / 60;
+    let s = total % 60;
+    format!("{m:02}:{s:02}")
+}
+
+/// Compact top-bar Hot Record toggle pill with elapsed timer when recording.
+pub fn hot_record_top_button(
+    ui: &mut Ui,
+    recording: bool,
+    elapsed_secs: f32,
+    hotkey_label: &str,
+) -> Response {
+    let hk = if hotkey_label.is_empty() {
+        "F10"
+    } else {
+        hotkey_label
+    };
+    let r = CornerRadius::same(RADIUS_CONTROL);
+    if recording {
+        let label = format!("● REC {}", format_mm_ss(elapsed_secs));
+        let tip = format!("Stop Hot Recording raw System 1 feed (hotkey: {hk})");
+        ui.scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.bg_fill = ALERT_RED;
+            w.inactive.weak_bg_fill = ALERT_RED;
+            w.inactive.bg_stroke = Stroke::new(1.0_f32, ALERT_RED);
+            w.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+            w.inactive.corner_radius = r;
+            w.hovered.bg_fill = ALERT_RED_HOVER;
+            w.hovered.weak_bg_fill = ALERT_RED_HOVER;
+            w.hovered.bg_stroke = Stroke::new(1.0_f32, ALERT_RED_HOVER);
+            w.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+            w.hovered.corner_radius = r;
+            w.active.bg_fill = ALERT_RED_ACTIVE;
+            w.active.weak_bg_fill = ALERT_RED_ACTIVE;
+            w.active.bg_stroke = Stroke::new(1.0_f32, ALERT_RED_ACTIVE);
+            w.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+            w.active.corner_radius = r;
+            ui.add(
+                Button::new(
+                    RichText::new(label)
+                        .font(FontId::monospace(11.5))
+                        .color(Color32::WHITE)
+                        .strong(),
+                )
+                .corner_radius(r)
+                .min_size(vec2(0.0, 26.0)),
+            )
+            .on_hover_text(tip)
+        })
+        .inner
+    } else {
+        let tip = format!("Record raw System 1 video + audio & transcribe (hotkey: {hk})");
+        ui.add(
+            Button::new(RichText::new("● Rec").color(ALERT_RED).size(12.0).strong())
+                .fill(BG_RAISED)
+                .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+                .corner_radius(r)
+                .min_size(vec2(0.0, 26.0)),
+        )
+        .on_hover_text(tip)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HotRecordUiAction {
+    None,
+    ToggleRecord,
+    UpdateConfig {
+        model_id: String,
+        custom_model_path: Option<String>,
+        language: String,
+        use_cuda: bool,
+        auto_transcribe: bool,
+    },
+    DownloadModel(String),
+    DownloadRuntime {
+        cuda: bool,
+    },
+    BrowseLocalModel,
+    CopyText(String),
+    AddTextOverlay(String),
+    ClearHistory,
+}
+
+/// Shared Hot Recording & Offline Whisper Large card for both `studio-node` and `operator-desk`.
+pub fn hot_record_whisper_card(
+    ui: &mut Ui,
+    state: &HotRecordState,
+    hotkey_label: &str,
+    allow_local_browse: bool,
+) -> HotRecordUiAction {
+    let mut action = HotRecordUiAction::None;
+    let hk = if hotkey_label.is_empty() {
+        "F10"
+    } else {
+        hotkey_label
+    };
+
+    let (badge_state, badge_label) = if state.recording {
+        (TallyState::Alert, format!("REC {}", format_mm_ss(state.recording_elapsed_secs)))
+    } else if state.transcribing {
+        (TallyState::Standby, "Whisper…".to_string())
+    } else if state.downloading {
+        (TallyState::Standby, format!("{:.0}%", state.download_progress * 100.0))
+    } else if state.cuda_runtime_installed || state.cpu_runtime_installed {
+        (
+            TallyState::Live,
+            if state.active_backend.is_empty() || state.active_backend == "Idle" {
+                "Ready".to_string()
+            } else {
+                state.active_backend.clone()
+            },
+        )
+    } else {
+        (TallyState::Offline, "Setup".to_string())
+    };
+
+    section_card(
+        ui,
+        "Hot record & Whisper",
+        |ui| {
+            tally_badge(ui, badge_state, &badge_label);
+        },
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            let full_w = ui.available_width();
+
+            // Primary Start / Stop Recording button
+            let rec_resp = if state.recording {
+                ui.scope(|ui| {
+                    let r = CornerRadius::same(RADIUS_CONTROL);
+                    let w = &mut ui.visuals_mut().widgets;
+                    w.inactive.bg_fill = ALERT_RED;
+                    w.inactive.weak_bg_fill = ALERT_RED;
+                    w.inactive.bg_stroke = Stroke::new(1.0_f32, ALERT_RED);
+                    w.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+                    w.inactive.corner_radius = r;
+                    w.hovered.bg_fill = ALERT_RED_HOVER;
+                    w.hovered.weak_bg_fill = ALERT_RED_HOVER;
+                    w.hovered.bg_stroke = Stroke::new(1.0_f32, ALERT_RED_HOVER);
+                    w.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+                    w.hovered.corner_radius = r;
+                    w.active.bg_fill = ALERT_RED_ACTIVE;
+                    w.active.weak_bg_fill = ALERT_RED_ACTIVE;
+                    w.active.bg_stroke = Stroke::new(1.0_f32, ALERT_RED_ACTIVE);
+                    w.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+                    w.active.corner_radius = r;
+                    ui.add_sized(
+                        vec2(full_w, 32.0),
+                        Button::new(
+                            RichText::new(format!(
+                                "■ Stop & transcribe ({})",
+                                format_mm_ss(state.recording_elapsed_secs)
+                            ))
+                            .color(Color32::WHITE)
+                            .size(12.0)
+                            .strong(),
+                        )
+                        .corner_radius(r),
+                    )
+                })
+                .inner
+                .on_hover_text(format!("Stop recording raw System 1 feed (hotkey: {hk})"))
+            } else {
+                ui.add_sized(
+                    vec2(full_w, 32.0),
+                    Button::new(
+                        RichText::new("● Start hot record (Raw)")
+                            .color(TEXT_PRIMARY)
+                            .size(12.0)
+                            .strong(),
+                    )
+                    .fill(BG_RAISED)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+                    .corner_radius(CornerRadius::same(RADIUS_CONTROL)),
+                )
+                .on_hover_text(format!(
+                    "Record raw System 1 video + audio without overlays/talkback (hotkey: {hk})"
+                ))
+            };
+            if rec_resp.clicked() {
+                action = HotRecordUiAction::ToggleRecord;
+            }
+
+            // Runtime download pills (CUDA + CPU)
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let half = ((full_w - 5.0) * 0.5).max(60.0);
+                let cuda_text = if state.cuda_runtime_installed {
+                    "CUDA ✓"
+                } else {
+                    "Get CUDA"
+                };
+                if ui
+                    .add_enabled(
+                        !state.downloading,
+                        Button::new(
+                            RichText::new(cuda_text)
+                                .size(11.0)
+                                .color(if state.cuda_runtime_installed {
+                                    LIVE_GREEN
+                                } else {
+                                    TEXT_PRIMARY
+                                }),
+                        )
+                        .fill(BG_RAISED)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(vec2(half, 24.0)),
+                    )
+                    .on_hover_text("Download Whisper CUDA 12 runtime (~690 MB) from repo mirror")
+                    .clicked()
+                {
+                    action = HotRecordUiAction::DownloadRuntime { cuda: true };
+                }
+
+                let cpu_text = if state.cpu_runtime_installed {
+                    "CPU ✓"
+                } else {
+                    "Get CPU"
+                };
+                if ui
+                    .add_enabled(
+                        !state.downloading,
+                        Button::new(
+                            RichText::new(cpu_text)
+                                .size(11.0)
+                                .color(if state.cpu_runtime_installed {
+                                    LIVE_GREEN
+                                } else {
+                                    TEXT_PRIMARY
+                                }),
+                        )
+                        .fill(BG_RAISED)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(vec2(half, 24.0)),
+                    )
+                    .on_hover_text("Download Whisper CPU runtime (~4 MB) from repo mirror")
+                    .clicked()
+                {
+                    action = HotRecordUiAction::DownloadRuntime { cuda: false };
+                }
+            });
+
+            // Model selector
+            let mut next_model = state.selected_model_id.clone();
+            let mut next_custom = state.custom_model_path.clone();
+            let mut next_lang = if state.whisper_language.is_empty() {
+                "fa".to_string()
+            } else {
+                state.whisper_language.clone()
+            };
+            let mut next_cuda = state.whisper_use_cuda;
+            let mut next_auto = state.auto_transcribe;
+            let mut cfg_changed = false;
+
+            let selected_info = state.models.iter().find(|m| m.id == next_model);
+            let selected_label = if let Some(ref custom) = next_custom {
+                format!("Custom: {}", custom.rsplit(['\\', '/']).next().unwrap_or(custom))
+            } else if let Some(m) = selected_info {
+                format!("{} ({} MB){}", m.label, m.size_mb, if m.installed { " ✓" } else { "" })
+            } else {
+                "Select model...".to_string()
+            };
+
+            egui::ComboBox::from_id_salt("whisper_model_sel")
+                .selected_text(selected_label)
+                .truncate()
+                .width((full_w - 2.0).max(120.0))
+                .show_ui(ui, |ui| {
+                    for m in &state.models {
+                        let txt = format!(
+                            "{} ({} MB){}",
+                            m.label,
+                            m.size_mb,
+                            if m.installed { " ✓" } else { "" }
+                        );
+                        let active = next_custom.is_none() && next_model == m.id;
+                        if ui.selectable_label(active, txt).clicked() {
+                            next_model = m.id.clone();
+                            next_custom = None;
+                            cfg_changed = true;
+                        }
+                    }
+                });
+
+            // Model download + optional local .bin browse
+            let model_installed = next_custom.is_some()
+                || selected_info.is_some_and(|m| m.installed);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let dl_w = if allow_local_browse {
+                    ((full_w - 5.0) * 0.62).max(80.0)
+                } else {
+                    full_w
+                };
+                let dl_label = if model_installed {
+                    "Re-download model"
+                } else {
+                    "Download model"
+                };
+                if ui
+                    .add_enabled(
+                        !state.downloading && !next_model.is_empty(),
+                        Button::new(RichText::new(dl_label).size(11.0).color(TEXT_PRIMARY))
+                            .fill(BG_RAISED)
+                            .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(vec2(dl_w, 24.0)),
+                    )
+                    .on_hover_text("Download from GitHub repo mirror (auto-fallback to HuggingFace)")
+                    .clicked()
+                {
+                    action = HotRecordUiAction::DownloadModel(next_model.clone());
+                }
+                if allow_local_browse {
+                    let b_w = (full_w - dl_w - 5.0).max(52.0);
+                    if ui
+                        .add(
+                            Button::new(RichText::new("Browse…").size(11.0).color(TEXT_SECONDARY))
+                                .fill(BG_RAISED)
+                                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(vec2(b_w, 24.0)),
+                        )
+                        .on_hover_text("Use an already downloaded local .bin GGML model file")
+                        .clicked()
+                    {
+                        action = HotRecordUiAction::BrowseLocalModel;
+                    }
+                }
+            });
+
+            if state.downloading {
+                ui.add(
+                    egui::ProgressBar::new(state.download_progress.clamp(0.0, 1.0))
+                        .show_percentage()
+                        .text(state.download_label.as_str()),
+                );
+            }
+
+            // Language selector (FA / Auto / EN)
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Lang").color(TEXT_MUTED).size(11.0));
+                let gap = 4.0_f32;
+                let bw = ((ui.available_width() - gap * 2.0) / 3.0).max(36.0);
+                ui.spacing_mut().item_spacing.x = gap;
+                for (code, lbl) in [("fa", "FA"), ("auto", "Auto"), ("en", "EN")] {
+                    let active = next_lang == code;
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(lbl)
+                                    .size(11.0)
+                                    .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                            )
+                            .fill(if active { BG_HOVER } else { BG_RAISED })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active { ACCENT } else { HAIRLINE },
+                            ))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(vec2(bw, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        next_lang = code.to_string();
+                        cfg_changed = true;
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut next_cuda, "CUDA + CPU fallback")
+                    .changed()
+                {
+                    cfg_changed = true;
+                }
+                if ui.checkbox(&mut next_auto, "Auto").changed() {
+                    cfg_changed = true;
+                }
+            });
+
+            if cfg_changed && matches!(action, HotRecordUiAction::None) {
+                action = HotRecordUiAction::UpdateConfig {
+                    model_id: next_model,
+                    custom_model_path: next_custom,
+                    language: next_lang,
+                    use_cuda: next_cuda,
+                    auto_transcribe: next_auto,
+                };
+            }
+
+            if !state.whisper_status.is_empty() {
+                ui.label(
+                    RichText::new(&state.whisper_status)
+                        .color(if state.whisper_status.starts_with("Error") || state.whisper_status.contains("failed") {
+                            ALERT_RED
+                        } else if state.transcribing {
+                            WARN_AMBER
+                        } else {
+                            TEXT_MUTED
+                        })
+                        .size(10.5),
+                );
+            }
+
+            // Latest transcript box (RTL-shaped Persian + Copy + + Overlay)
+            if let Some(ref latest) = state.latest_transcript {
+                ui.add_space(2.0);
+                let has_rtl = rtl::contains_rtl(&latest.text);
+                let shaped = rtl::shape_for_egui(&latest.text);
+                Frame::new()
+                    .fill(BG_CHROME)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(RADIUS_KEYCAP))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let layout = if has_rtl {
+                            Layout::top_down(Align::RIGHT)
+                        } else {
+                            Layout::top_down(Align::LEFT)
+                        };
+                        ui.with_layout(layout, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(shaped.as_ref())
+                                        .font(if has_rtl {
+                                            FontId::new(12.5, rtl::persian_font_family())
+                                        } else {
+                                            FontId::proportional(12.0)
+                                        })
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {:.1}s · {}",
+                                latest.backend_used, latest.duration_secs, latest.timestamp_label
+                            ))
+                            .font(FontId::monospace(9.5))
+                            .color(TEXT_MUTED),
+                        );
+                    });
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let half = ((full_w - 5.0) * 0.5).max(60.0);
+                    if ui
+                        .add(
+                            Button::new(RichText::new("Copy text").size(11.0).color(TEXT_PRIMARY))
+                                .fill(BG_RAISED)
+                                .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(vec2(half, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        action = HotRecordUiAction::CopyText(latest.text.clone());
+                    }
+                    if ui
+                        .add(
+                            Button::new(RichText::new("+ Text Overlay").size(11.0).color(TEXT_PRIMARY))
+                                .fill(BG_RAISED)
+                                .stroke(Stroke::new(1.0_f32, ACCENT))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(vec2(half, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        action = HotRecordUiAction::AddTextOverlay(latest.text.clone());
+                    }
+                });
+            }
+
+            // Collapsible recent transcripts list
+            if state.recent_transcripts.len() > 1 {
+                ui.collapsing(
+                    format!("Recent clips ({})", state.recent_transcripts.len()),
+                    |ui| {
+                        for entry in &state.recent_transcripts {
+                            let preview: String = entry.text.chars().take(48).collect();
+                            let suffix = if entry.text.chars().count() > 48 {
+                                "…"
+                            } else {
+                                ""
+                            };
+                            Frame::new()
+                                .fill(BG_CHROME)
+                                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(6, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        rtl::ui_rich_text(
+                                            &format!("{preview}{suffix}"),
+                                            11.0,
+                                            TEXT_SECONDARY,
+                                        ),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:.1}s", entry.duration_secs))
+                                                .font(FontId::monospace(9.5))
+                                                .color(TEXT_MUTED),
+                                        );
+                                        if ui
+                                            .small_button("Copy")
+                                            .clicked()
+                                        {
+                                            action = HotRecordUiAction::CopyText(entry.text.clone());
+                                        }
+                                        if ui
+                                            .small_button("+ Overlay")
+                                            .clicked()
+                                        {
+                                            action = HotRecordUiAction::AddTextOverlay(entry.text.clone());
+                                        }
+                                    });
+                                });
+                            ui.add_space(3.0);
+                        }
+                        if ui.small_button("Clear history").clicked() {
+                            action = HotRecordUiAction::ClearHistory;
+                        }
+                    },
+                );
+            }
+        },
+    );
+
+    action
 }

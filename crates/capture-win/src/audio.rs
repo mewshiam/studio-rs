@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Sample, SampleFormat, Stream, StreamConfig};
@@ -7,6 +7,14 @@ use protocol::AudioDeviceInfo;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 use tracing::{info, warn};
+
+#[derive(Debug, Clone)]
+pub struct RecordedAudioChunk {
+    pub sample_rate: u32,
+    pub stereo_f32: Vec<f32>,
+}
+
+type RecorderSink = (Arc<AtomicBool>, Arc<Mutex<Option<mpsc::SyncSender<RecordedAudioChunk>>>>);
 
 pub fn enumerate_audio_inputs() -> Vec<AudioDeviceInfo> {
     let host = cpal::default_host();
@@ -164,6 +172,9 @@ pub struct AudioEngine {
     talkback_gain_bits: Arc<AtomicU32>,
     talkback_ducking_bits: Arc<AtomicU32>,
     talkback_peak_bits: Arc<AtomicU32>,
+
+    recorder_active: Arc<AtomicBool>,
+    recorder_tx: Arc<Mutex<Option<mpsc::SyncSender<RecordedAudioChunk>>>>,
 }
 
 impl Default for AudioEngine {
@@ -193,7 +204,15 @@ impl AudioEngine {
             talkback_gain_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             talkback_ducking_bits: Arc::new(AtomicU32::new(0.5f32.to_bits())),
             talkback_peak_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            recorder_active: Arc::new(AtomicBool::new(false)),
+            recorder_tx: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_recorder_sink(&self, sink: Option<mpsc::SyncSender<RecordedAudioChunk>>) {
+        let active = sink.is_some();
+        *self.recorder_tx.lock().unwrap() = sink;
+        self.recorder_active.store(active, Ordering::Release);
     }
 
     pub fn active_input(&self) -> Option<String> {
@@ -371,10 +390,14 @@ impl AudioEngine {
 
         let err_fn = |err| warn!("audio stream error: {err}");
 
-        // 1. Main capture card input stream
+        // 1. Main capture card input stream (tapped raw for Hot Recording; never includes talkback)
         if let Some(ref in_name) = self.active_input {
             let target_rate = if output_active { out_rate } else { 0 };
             let enqueue = output_active && self.passthrough;
+            let rec_sink = Some((
+                Arc::clone(&self.recorder_active),
+                Arc::clone(&self.recorder_tx),
+            ));
             self.main_stream = open_input_stream(
                 &host,
                 in_name,
@@ -383,6 +406,7 @@ impl AudioEngine {
                 Arc::clone(&self.gain_bits),
                 Arc::clone(&self.peak_bits),
                 enqueue,
+                rec_sink,
                 "main capture",
             );
         }
@@ -398,6 +422,7 @@ impl AudioEngine {
                 Arc::clone(&self.talkback_gain_bits),
                 Arc::clone(&self.talkback_peak_bits),
                 output_active,
+                None,
                 "talkback mic",
             );
             if stream.is_some() {
@@ -547,6 +572,7 @@ fn open_input_stream<P>(
     gain_bits: Arc<AtomicU32>,
     peak_bits: Arc<AtomicU32>,
     enqueue: bool,
+    recorder_sink: Option<RecorderSink>,
     role: &str,
 ) -> Option<Stream>
 where
@@ -581,11 +607,13 @@ where
                 push_interleaved(
                     data.iter().copied(),
                     in_channels,
+                    in_rate,
                     &mut prod,
                     &mut resampler,
                     &gain_bits,
                     &peak_bits,
                     enqueue,
+                    recorder_sink.as_ref(),
                 );
             },
             err_fn,
@@ -597,11 +625,13 @@ where
                 push_interleaved(
                     data.iter().map(|s| s.to_sample::<f32>()),
                     in_channels,
+                    in_rate,
                     &mut prod,
                     &mut resampler,
                     &gain_bits,
                     &peak_bits,
                     enqueue,
+                    recorder_sink.as_ref(),
                 );
             },
             err_fn,
@@ -613,11 +643,13 @@ where
                 push_interleaved(
                     data.iter().map(|s| s.to_sample::<f32>()),
                     in_channels,
+                    in_rate,
                     &mut prod,
                     &mut resampler,
                     &gain_bits,
                     &peak_bits,
                     enqueue,
+                    recorder_sink.as_ref(),
                 );
             },
             err_fn,
@@ -648,32 +680,48 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_interleaved<I, P>(
     samples: I,
     in_channels: usize,
+    in_rate: u32,
     prod: &mut P,
     resampler: &mut ResamplerState,
     gain_bits: &AtomicU32,
     peak_bits: &AtomicU32,
     enqueue: bool,
+    recorder_sink: Option<&RecorderSink>,
 ) where
     I: Iterator<Item = f32>,
     P: Producer<Item = f32>,
 {
     let gain = f32::from_bits(gain_bits.load(Ordering::Relaxed));
+    let rec_gain = if gain > 0.01 { gain } else { 1.0 };
     let nch = in_channels.max(1);
+    let record_now = recorder_sink.is_some_and(|(flag, _)| flag.load(Ordering::Relaxed));
+    let mut rec_stereo = if record_now {
+        Vec::with_capacity(512)
+    } else {
+        Vec::new()
+    };
 
     let mut peak = 0.0f32;
     let mut ch = 0usize;
     let mut left = 0.0f32;
+    let mut raw_left = 0.0f32;
 
     for raw in samples {
         let s = (raw * gain).clamp(-1.5, 1.5);
+        let rs = (raw * rec_gain).clamp(-1.0, 1.0);
         let a = s.abs().min(1.0);
         if a > peak {
             peak = a;
         }
         if nch == 1 {
+            if record_now {
+                rec_stereo.push(rs);
+                rec_stereo.push(rs);
+            }
             if enqueue {
                 resampler.push_frame(s, s, |ol, or| {
                     let _ = prod.try_push(ol);
@@ -682,7 +730,12 @@ fn push_interleaved<I, P>(
             }
         } else if ch == 0 {
             left = s;
+            raw_left = rs;
         } else if ch == 1 {
+            if record_now {
+                rec_stereo.push(raw_left);
+                rec_stereo.push(rs);
+            }
             if enqueue {
                 resampler.push_frame(left, s, |ol, or| {
                     let _ = prod.try_push(ol);
@@ -693,6 +746,19 @@ fn push_interleaved<I, P>(
         ch += 1;
         if ch >= nch {
             ch = 0;
+        }
+    }
+
+    if record_now && !rec_stereo.is_empty() {
+        if let Some((_, tx_mutex)) = recorder_sink {
+            if let Ok(guard) = tx_mutex.try_lock() {
+                if let Some(ref tx) = *guard {
+                    let _ = tx.try_send(RecordedAudioChunk {
+                        sample_rate: in_rate,
+                        stereo_f32: rec_stereo,
+                    });
+                }
+            }
         }
     }
 

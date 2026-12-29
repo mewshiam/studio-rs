@@ -13,7 +13,7 @@ use protocol::{
     OverlayTransform, TextAlign, WindowInfo, WindowOrigin, DEFAULT_PORT,
 };
 use serde::{Deserialize, Serialize};
-use studio_ui::canvas::{draw_program_monitor, ActiveDrag, MonitorTelemetryBar};
+use studio_ui::canvas::{draw_program_monitor, ActiveDrag, MonitorTelemetryBar, MonitorViewState};
 use studio_ui::rtl;
 use studio_ui::theme::{
     apply_studio_theme, bar_divider, left_sidebar_frame, monitor_frame, paint_bottom_hairline,
@@ -21,9 +21,10 @@ use studio_ui::theme::{
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use studio_ui::widgets::{
-    bypass_button, capture_egui_hotkey, equal_action_row, hotkey_row, layer_row, overlay_inspector,
-    overlay_kind_tag, primary_button, secondary_button, secondary_button_full, section_card,
-    talkback_button, tally_badge, vu_meter, HotkeyRowAction, LayerRowAction, TallyState,
+    bypass_button, capture_egui_hotkey, equal_action_row, hot_record_top_button,
+    hot_record_whisper_card, hotkey_row, layer_row, overlay_inspector, overlay_kind_tag,
+    primary_button, secondary_button, secondary_button_full, section_card, talkback_button,
+    tally_badge, vu_meter, HotRecordUiAction, HotkeyRowAction, LayerRowAction, TallyState,
 };
 use uuid::Uuid;
 
@@ -35,6 +36,7 @@ fn default_clean_feed_hotkey() -> Option<HotkeyBinding> {
 enum HotkeySlot {
     CleanFeed,
     Talkback,
+    HotRecord,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +47,8 @@ struct OperatorConfig {
     clean_feed_hotkey: Option<HotkeyBinding>,
     #[serde(default)]
     talkback_hotkey: Option<HotkeyBinding>,
+    #[serde(default)]
+    hot_record_hotkey: Option<HotkeyBinding>,
 }
 
 impl Default for OperatorConfig {
@@ -54,6 +58,7 @@ impl Default for OperatorConfig {
             token: String::new(),
             clean_feed_hotkey: default_clean_feed_hotkey(),
             talkback_hotkey: None,
+            hot_record_hotkey: None,
         }
     }
 }
@@ -93,6 +98,7 @@ struct OperatorApp {
     last_state_sync: Instant,
     last_drag_send: Instant,
     drag_state: Option<ActiveDrag>,
+    monitor_view: MonitorViewState,
 
     preview_tex: Option<egui::TextureHandle>,
     last_preview_seq: u64,
@@ -119,6 +125,7 @@ impl OperatorApp {
             cfg.clean_feed_hotkey.clone(),
             cfg.talkback_hotkey.clone(),
             false,
+            cfg.hot_record_hotkey.clone(),
             Some(Arc::new(move || wake_ctx.request_repaint())),
         );
         let (shared_frame_tx, shared_frame_rx) = std::sync::mpsc::sync_channel(8);
@@ -138,6 +145,7 @@ impl OperatorApp {
             last_state_sync: Instant::now(),
             last_drag_send: Instant::now(),
             drag_state: None,
+            monitor_view: MonitorViewState::default(),
             preview_tex: None,
             last_preview_seq: 0,
             preview_fps_timer: Instant::now(),
@@ -157,6 +165,7 @@ impl OperatorApp {
             self.config.clean_feed_hotkey.clone(),
             self.config.talkback_hotkey.clone(),
             self.remote_state.talkback_push_to_talk,
+            self.config.hot_record_hotkey.clone(),
             self.recording_hotkey.is_some(),
         );
     }
@@ -224,6 +233,33 @@ impl OperatorApp {
                 y: 0.08,
                 width: 0.34,
                 height: 0.14,
+                z_index: (self.local_overlays_draft.len() as i32 + 1) * 10,
+                ..Default::default()
+            },
+        };
+        self.send(ClientMessage::UpsertOverlay(spec.clone()));
+        self.local_overlays_draft.push(spec);
+        self.selected_overlay = Some(id);
+    }
+
+    fn add_transcript_overlay(&mut self, text: String) {
+        let id = Uuid::new_v4();
+        let spec = OverlaySpec {
+            id,
+            name: format!("Transcript {}", self.local_overlays_draft.len() + 1),
+            kind: OverlayKind::Text {
+                content: text,
+                font_size: 32.0,
+                text_color: [255, 255, 255, 255],
+                bg_color: [11, 11, 12, 215],
+                padding: 14.0,
+                align: TextAlign::Auto,
+            },
+            transform: OverlayTransform {
+                x: 0.10,
+                y: 0.76,
+                width: 0.80,
+                height: 0.16,
                 z_index: (self.local_overlays_draft.len() as i32 + 1) * 10,
                 ..Default::default()
             },
@@ -478,6 +514,11 @@ impl eframe::App for OperatorApp {
                         ));
                     }
                 }
+                HotkeyAction::ToggleHotRecord => {
+                    if connected {
+                        self.send(ClientMessage::ToggleHotRecord);
+                    }
+                }
             }
         }
 
@@ -493,6 +534,12 @@ impl eframe::App for OperatorApp {
             .as_ref()
             .map(|b| b.display_label())
             .unwrap_or_default();
+        let hr_hk_label = self
+            .config
+            .hot_record_hotkey
+            .as_ref()
+            .map(|b| b.display_label())
+            .unwrap_or_default();
 
         if let Some(slot) = self.recording_hotkey {
             if let Some(captured) = capture_egui_hotkey(ctx) {
@@ -500,6 +547,7 @@ impl eframe::App for OperatorApp {
                     match slot {
                         HotkeySlot::CleanFeed => self.config.clean_feed_hotkey = Some(binding),
                         HotkeySlot::Talkback => self.config.talkback_hotkey = Some(binding),
+                        HotkeySlot::HotRecord => self.config.hot_record_hotkey = Some(binding),
                     }
                     self.save_config();
                 }
@@ -514,6 +562,9 @@ impl eframe::App for OperatorApp {
                 self.send(ClientMessage::SetCleanFeedBypass(
                     !self.remote_state.clean_feed_bypass,
                 ));
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
+                self.monitor_view.reset();
             }
             if ctx.input(|i| i.key_pressed(egui::Key::H)) {
                 if let Some(sel_id) = self.selected_overlay {
@@ -530,13 +581,38 @@ impl eframe::App for OperatorApp {
                     }
                 }
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
-                if let Some(sel_id) = self.selected_overlay.take() {
-                    self.local_overlays_draft.retain(|o| o.id != sel_id);
-                    if let Some(job) = self.shared_windows.remove(&sel_id) {
-                        job.stop.store(true, Ordering::Relaxed);
+            if ctx.input(|i| i.key_pressed(egui::Key::L)) {
+                if let Some(sel_id) = self.selected_overlay {
+                    let updated = self
+                        .local_overlays_draft
+                        .iter_mut()
+                        .find(|o| o.id == sel_id)
+                        .map(|ov| {
+                            ov.transform.locked = !ov.transform.locked;
+                            ov.clone()
+                        });
+                    if let Some(spec) = updated {
+                        self.send(ClientMessage::UpsertOverlay(spec));
                     }
-                    self.send(ClientMessage::RemoveOverlay(sel_id));
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+                if let Some(sel_id) = self.selected_overlay {
+                    let is_locked = self
+                        .local_overlays_draft
+                        .iter()
+                        .find(|o| o.id == sel_id)
+                        .is_some_and(|o| o.transform.locked);
+                    if is_locked {
+                        self.status_msg = "Overlay is locked — unlock it (L) before deleting".into();
+                    } else {
+                        self.selected_overlay = None;
+                        self.local_overlays_draft.retain(|o| o.id != sel_id);
+                        if let Some(job) = self.shared_windows.remove(&sel_id) {
+                            job.stop.store(true, Ordering::Relaxed);
+                        }
+                        self.send(ClientMessage::RemoveOverlay(sel_id));
+                    }
                 }
             }
         }
@@ -580,6 +656,16 @@ impl eframe::App for OperatorApp {
                             let bypass = self.remote_state.clean_feed_bypass;
                             if bypass_button(ui, bypass, &cf_hk_label).clicked() {
                                 self.send(ClientMessage::SetCleanFeedBypass(!bypass));
+                            }
+                            if hot_record_top_button(
+                                ui,
+                                self.remote_state.hot_record.recording,
+                                self.remote_state.hot_record.recording_elapsed_secs,
+                                &hr_hk_label,
+                            )
+                            .clicked()
+                            {
+                                self.send(ClientMessage::ToggleHotRecord);
                             }
                         }
 
@@ -648,9 +734,11 @@ impl eframe::App for OperatorApp {
                                     let selected = self.selected_overlay == Some(ov.id);
                                     match layer_row(
                                         ui,
+                                        ov.id,
                                         &ov.name,
                                         overlay_kind_tag(&ov.kind),
                                         ov.transform.visible,
+                                        ov.transform.locked,
                                         selected,
                                     ) {
                                         LayerRowAction::Select => {
@@ -660,8 +748,14 @@ impl eframe::App for OperatorApp {
                                             ov.transform.visible = !ov.transform.visible;
                                             upsert_list.push(ov.clone());
                                         }
+                                        LayerRowAction::ToggleLock => {
+                                            ov.transform.locked = !ov.transform.locked;
+                                            upsert_list.push(ov.clone());
+                                        }
                                         LayerRowAction::Delete => {
-                                            remove_id = Some(ov.id);
+                                            if !ov.transform.locked {
+                                                remove_id = Some(ov.id);
+                                            }
                                         }
                                         LayerRowAction::None => {}
                                     }
@@ -1174,6 +1268,51 @@ impl eframe::App for OperatorApp {
                             confine_cursor_to_primary: clip,
                         });
                     }
+                    ui.add_space(10.0);
+
+                    let hr_action = hot_record_whisper_card(
+                        ui,
+                        &self.remote_state.hot_record,
+                        &hr_hk_label,
+                        false,
+                    );
+                    match hr_action {
+                        HotRecordUiAction::None | HotRecordUiAction::BrowseLocalModel => {}
+                        HotRecordUiAction::ToggleRecord => {
+                            self.send(ClientMessage::ToggleHotRecord);
+                        }
+                        HotRecordUiAction::UpdateConfig {
+                            model_id,
+                            custom_model_path,
+                            language,
+                            use_cuda,
+                            auto_transcribe,
+                        } => {
+                            self.send(ClientMessage::SetWhisperConfig {
+                                model_id,
+                                custom_model_path,
+                                language,
+                                use_cuda,
+                                auto_transcribe,
+                            });
+                        }
+                        HotRecordUiAction::DownloadModel(id) => {
+                            self.send(ClientMessage::DownloadWhisperModel(id));
+                        }
+                        HotRecordUiAction::DownloadRuntime { cuda } => {
+                            self.send(ClientMessage::DownloadWhisperRuntime { cuda });
+                        }
+                        HotRecordUiAction::CopyText(text) => {
+                            ctx.copy_text(text);
+                            self.status_msg = "Copied transcript to clipboard".into();
+                        }
+                        HotRecordUiAction::AddTextOverlay(text) => {
+                            self.add_transcript_overlay(text);
+                        }
+                        HotRecordUiAction::ClearHistory => {
+                            self.send(ClientMessage::ClearTranscriptHistory);
+                        }
+                    }
                     }); // end add_enabled_ui(connected)
 
                     ui.add_space(10.0);
@@ -1229,6 +1368,25 @@ impl eframe::App for OperatorApp {
                                 }
                                 HotkeyRowAction::None => {}
                             }
+                            match hotkey_row(
+                                ui,
+                                "Hot record",
+                                self.config.hot_record_hotkey.as_ref(),
+                                self.recording_hotkey == Some(HotkeySlot::HotRecord),
+                                hk_status.hot_record_active,
+                                hk_status.hot_record_error.as_deref(),
+                            ) {
+                                HotkeyRowAction::StartRecord => {
+                                    self.recording_hotkey = Some(HotkeySlot::HotRecord);
+                                    self.sync_hotkeys();
+                                }
+                                HotkeyRowAction::Clear => {
+                                    self.config.hot_record_hotkey = None;
+                                    self.save_config();
+                                    self.sync_hotkeys();
+                                }
+                                HotkeyRowAction::None => {}
+                            }
                         },
                     );
 
@@ -1276,6 +1434,8 @@ impl eframe::App for OperatorApp {
                     &mut self.local_overlays_draft,
                     &mut self.selected_overlay,
                     &mut self.drag_state,
+                    &mut self.monitor_view,
+                    false,
                     &telemetry,
                     if connected {
                         "Waiting for video frame"

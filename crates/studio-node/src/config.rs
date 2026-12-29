@@ -12,6 +12,22 @@ fn default_talkback_hotkey() -> Option<HotkeyBinding> {
     Some(HotkeyBinding::talkback_default())
 }
 
+fn default_hot_record_hotkey() -> Option<HotkeyBinding> {
+    Some(HotkeyBinding::record_default())
+}
+
+fn default_whisper_model_id() -> String {
+    capture_win::whisper::DEFAULT_WHISPER_MODEL_ID.to_string()
+}
+
+fn default_whisper_language() -> String {
+    "fa".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 fn default_gain() -> f32 {
     1.0
 }
@@ -31,6 +47,8 @@ pub struct NodeConfig {
     pub clean_feed_hotkey: Option<HotkeyBinding>,
     #[serde(default = "default_talkback_hotkey")]
     pub talkback_hotkey: Option<HotkeyBinding>,
+    #[serde(default = "default_hot_record_hotkey")]
+    pub hot_record_hotkey: Option<HotkeyBinding>,
 
     #[serde(default)]
     pub audio_input: Option<String>,
@@ -49,6 +67,17 @@ pub struct NodeConfig {
     pub talkback_gain: f32,
     #[serde(default = "default_ducking")]
     pub talkback_ducking: f32,
+
+    #[serde(default = "default_whisper_model_id")]
+    pub whisper_model_id: String,
+    #[serde(default)]
+    pub whisper_custom_model_path: Option<String>,
+    #[serde(default = "default_whisper_language")]
+    pub whisper_language: String,
+    #[serde(default = "default_true")]
+    pub whisper_use_cuda: bool,
+    #[serde(default = "default_true")]
+    pub whisper_auto_transcribe: bool,
 }
 
 impl Default for NodeConfig {
@@ -61,6 +90,7 @@ impl Default for NodeConfig {
             preferred_projector_monitor: None,
             clean_feed_hotkey: default_clean_feed_hotkey(),
             talkback_hotkey: default_talkback_hotkey(),
+            hot_record_hotkey: default_hot_record_hotkey(),
             audio_input: None,
             audio_output: None,
             audio_passthrough: false,
@@ -69,6 +99,11 @@ impl Default for NodeConfig {
             talkback_push_to_talk: false,
             talkback_gain: default_gain(),
             talkback_ducking: default_ducking(),
+            whisper_model_id: default_whisper_model_id(),
+            whisper_custom_model_path: None,
+            whisper_language: default_whisper_language(),
+            whisper_use_cuda: true,
+            whisper_auto_transcribe: true,
         }
     }
 }

@@ -51,6 +51,15 @@ impl HotkeyBinding {
         }
     }
 
+    pub fn record_default() -> Self {
+        Self {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            key: "F10".to_string(),
+        }
+    }
+
     pub fn display_label(&self) -> String {
         let mut parts = Vec::with_capacity(4);
         if self.ctrl {
@@ -156,6 +165,8 @@ pub struct OverlayTransform {
     pub z_index: i32,
     pub visible: bool,
     pub show_on_projector: bool,
+    #[serde(default)]
+    pub locked: bool,
 }
 
 impl Default for OverlayTransform {
@@ -170,6 +181,7 @@ impl Default for OverlayTransform {
             z_index: 10,
             visible: true,
             show_on_projector: true,
+            locked: false,
         }
     }
 }
@@ -240,6 +252,49 @@ pub struct TelemetrySnapshot {
     pub connected_operators: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhisperModelInfo {
+    pub id: String,
+    pub label: String,
+    pub filename: String,
+    pub size_mb: u32,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptEntry {
+    pub id: Uuid,
+    pub timestamp_label: String,
+    pub mp4_path: String,
+    pub txt_path: String,
+    pub text: String,
+    pub model_id: String,
+    pub backend_used: String,
+    pub duration_secs: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HotRecordState {
+    pub recording: bool,
+    pub recording_elapsed_secs: f32,
+    pub transcribing: bool,
+    pub whisper_status: String,
+    pub active_backend: String,
+    pub cuda_runtime_installed: bool,
+    pub cpu_runtime_installed: bool,
+    pub downloading: bool,
+    pub download_label: String,
+    pub download_progress: f32,
+    pub selected_model_id: String,
+    pub custom_model_path: Option<String>,
+    pub whisper_language: String,
+    pub whisper_use_cuda: bool,
+    pub auto_transcribe: bool,
+    pub models: Vec<WhisperModelInfo>,
+    pub latest_transcript: Option<TranscriptEntry>,
+    pub recent_transcripts: Vec<TranscriptEntry>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeStateSnapshot {
     pub video_devices: Vec<CaptureDeviceInfo>,
@@ -272,6 +327,9 @@ pub struct NodeStateSnapshot {
     pub local_windows: Vec<WindowInfo>,
     pub overlays: Vec<OverlaySpec>,
     pub telemetry: TelemetrySnapshot,
+
+    #[serde(default)]
+    pub hot_record: HotRecordState,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -303,6 +361,19 @@ pub enum ClientMessage {
         confine_cursor_to_primary: bool,
     },
     SetCleanFeedBypass(bool),
+    ToggleHotRecord,
+    SetWhisperConfig {
+        model_id: String,
+        custom_model_path: Option<String>,
+        language: String,
+        use_cuda: bool,
+        auto_transcribe: bool,
+    },
+    DownloadWhisperModel(String),
+    DownloadWhisperRuntime {
+        cuda: bool,
+    },
+    ClearTranscriptHistory,
     UpsertOverlay(OverlaySpec),
     RemoveOverlay(OverlayId),
     UploadImage {
@@ -443,6 +514,19 @@ mod tests {
             confine_cursor_to_primary: false,
         });
         roundtrip_client(ClientMessage::SetCleanFeedBypass(true));
+        roundtrip_client(ClientMessage::ToggleHotRecord);
+        roundtrip_client(ClientMessage::SetWhisperConfig {
+            model_id: "large-v3-turbo-q5_0".into(),
+            custom_model_path: None,
+            language: "fa".into(),
+            use_cuda: true,
+            auto_transcribe: true,
+        });
+        roundtrip_client(ClientMessage::DownloadWhisperModel(
+            "large-v3-turbo-q5_0".into(),
+        ));
+        roundtrip_client(ClientMessage::DownloadWhisperRuntime { cuda: true });
+        roundtrip_client(ClientMessage::ClearTranscriptHistory);
         roundtrip_client(ClientMessage::UpsertOverlay(OverlaySpec {
             id,
             name: "Title".into(),
@@ -454,7 +538,10 @@ mod tests {
                 padding: 12.0,
                 align: TextAlign::Auto,
             },
-            transform: OverlayTransform::default(),
+            transform: OverlayTransform {
+                locked: true,
+                ..Default::default()
+            },
         }));
         roundtrip_client(ClientMessage::RemoveOverlay(id));
         roundtrip_client(ClientMessage::UploadImage {
@@ -484,6 +571,10 @@ mod tests {
         let tb = HotkeyBinding::talkback_default();
         assert_eq!(tb.display_label(), "F8");
         assert_eq!(tb.to_win32_vk(), Some(0x77));
+
+        let rec = HotkeyBinding::record_default();
+        assert_eq!(rec.display_label(), "F10");
+        assert_eq!(rec.to_win32_vk(), Some(0x79));
 
         let combo = HotkeyBinding {
             ctrl: true,
@@ -522,6 +613,16 @@ mod tests {
 
     #[test]
     fn server_messages_roundtrip() {
+        let entry = TranscriptEntry {
+            id: Uuid::new_v4(),
+            timestamp_label: "2026-12-29 16:40:00".into(),
+            mp4_path: "recordings/rec_20261229_164000.mp4".into(),
+            txt_path: "recordings/rec_20261229_164000.txt".into(),
+            text: "سلام دنیا".into(),
+            model_id: "large-v3-turbo-q5_0".into(),
+            backend_used: "CUDA".into(),
+            duration_secs: 12.5,
+        };
         roundtrip_server(ServerMessage::AuthResult {
             ok: true,
             error: None,
@@ -534,6 +635,28 @@ mod tests {
             }],
             active_video_device: TEST_PATTERN_DEVICE_ID.into(),
             audio_gain: 1.0,
+            hot_record: HotRecordState {
+                recording: true,
+                recording_elapsed_secs: 4.2,
+                whisper_status: "Ready".into(),
+                active_backend: "CUDA".into(),
+                cuda_runtime_installed: true,
+                cpu_runtime_installed: false,
+                selected_model_id: "large-v3-turbo-q5_0".into(),
+                whisper_language: "fa".into(),
+                whisper_use_cuda: true,
+                auto_transcribe: true,
+                models: vec![WhisperModelInfo {
+                    id: "large-v3-turbo-q5_0".into(),
+                    label: "Large v3 Turbo Q5_0".into(),
+                    filename: "ggml-large-v3-turbo-q5_0.bin".into(),
+                    size_mb: 547,
+                    installed: true,
+                }],
+                latest_transcript: Some(entry.clone()),
+                recent_transcripts: vec![entry],
+                ..Default::default()
+            },
             ..Default::default()
         }));
         roundtrip_server(ServerMessage::PreviewFrame {
@@ -557,6 +680,7 @@ mod tests {
             z_index: 5,
             visible: true,
             show_on_projector: true,
+            locked: false,
         }
         .clamped();
         assert_eq!(t.x, -0.5);
@@ -565,6 +689,7 @@ mod tests {
         assert_eq!(t.height, 1.5);
         assert_eq!(t.crop, [0.0, 0.49, 0.25, 0.49]);
         assert_eq!(t.opacity, 1.0);
+        assert!(!t.locked);
     }
 
     #[tokio::test]

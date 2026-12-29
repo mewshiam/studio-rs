@@ -9,7 +9,9 @@ use capture_win::audio::{
     enumerate_audio_inputs, enumerate_audio_outputs, find_preferred_input, AudioEngine,
 };
 use capture_win::hotkey::{GlobalHotkeyManager, HotkeyAction};
+use capture_win::recorder::HotRecorder;
 use capture_win::video::{enumerate_video_devices, find_preferred_device, VideoCaptureHandle};
+use capture_win::whisper::{WhisperConfig, WhisperManager};
 use capture_win::window_capture::{capture_window_rgba, downscale_rgba, enumerate_windows};
 use clap::Parser;
 use compositor::{Compositor, LocalMonitorTarget, PreviewReadback};
@@ -20,7 +22,7 @@ use protocol::{
     OverlayKind, OverlaySpec, OverlayTransform, TelemetrySnapshot, TextAlign, WindowInfo,
     WindowOrigin, TEST_PATTERN_DEVICE_ID,
 };
-use studio_ui::canvas::{draw_program_monitor, ActiveDrag, MonitorTelemetryBar};
+use studio_ui::canvas::{draw_program_monitor, ActiveDrag, MonitorTelemetryBar, MonitorViewState};
 use studio_ui::rtl;
 use studio_ui::theme::{
     apply_studio_theme, bar_divider, left_sidebar_frame, monitor_frame, paint_bottom_hairline,
@@ -28,9 +30,10 @@ use studio_ui::theme::{
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use studio_ui::widgets::{
-    bypass_button, capture_egui_hotkey, equal_action_row, hotkey_row, layer_row, overlay_inspector,
-    overlay_kind_tag, primary_button, secondary_button, secondary_button_full, section_card,
-    talkback_button, tally_badge, vu_meter, HotkeyRowAction, LayerRowAction, TallyState,
+    bypass_button, capture_egui_hotkey, equal_action_row, hot_record_top_button,
+    hot_record_whisper_card, hotkey_row, layer_row, overlay_inspector, overlay_kind_tag,
+    primary_button, secondary_button, secondary_button_full, section_card, talkback_button,
+    tally_badge, vu_meter, HotRecordUiAction, HotkeyRowAction, LayerRowAction, TallyState,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -48,6 +51,7 @@ const PREVIEW_H: u32 = 720;
 enum HotkeySlot {
     CleanFeed,
     Talkback,
+    HotRecord,
 }
 
 #[derive(Parser, Debug)]
@@ -91,6 +95,8 @@ struct StudioApp {
 
     video_capture: VideoCaptureHandle,
     audio_engine: AudioEngine,
+    hot_recorder: HotRecorder,
+    whisper: WhisperManager,
     hotkeys: GlobalHotkeyManager,
     recording_hotkey: Option<HotkeySlot>,
     ui_ptt_held: bool,
@@ -147,6 +153,7 @@ struct StudioApp {
     last_state_push: Instant,
     last_cursor_clip_active: bool,
     drag_state: Option<ActiveDrag>,
+    monitor_view: MonitorViewState,
     status_banner: String,
     clipboard: Option<arboard::Clipboard>,
 }
@@ -202,10 +209,20 @@ impl StudioApp {
             cfg.talkback_ducking,
         );
 
+        let hot_recorder = HotRecorder::new();
+        let whisper = WhisperManager::new(WhisperConfig {
+            model_id: cfg.whisper_model_id.clone(),
+            custom_model_path: cfg.whisper_custom_model_path.clone(),
+            language: cfg.whisper_language.clone(),
+            use_cuda: cfg.whisper_use_cuda,
+            auto_transcribe: cfg.whisper_auto_transcribe,
+        });
+
         let hotkeys = GlobalHotkeyManager::new(
             cfg.clean_feed_hotkey.clone(),
             cfg.talkback_hotkey.clone(),
             cfg.talkback_push_to_talk,
+            cfg.hot_record_hotkey.clone(),
             None,
         );
 
@@ -239,6 +256,7 @@ impl StudioApp {
             local_windows: local_windows.clone(),
             overlays: Vec::new(),
             telemetry: TelemetrySnapshot::default(),
+            hot_record: whisper.snapshot(false, 0.0),
         };
 
         let server = ServerHandle::start(cfg.port, cfg.token.clone(), initial_state)?;
@@ -323,6 +341,8 @@ impl StudioApp {
             preferred_projector_monitor,
             video_capture,
             audio_engine,
+            hot_recorder,
+            whisper,
             hotkeys,
             recording_hotkey: None,
             ui_ptt_held: false,
@@ -371,6 +391,7 @@ impl StudioApp {
             last_state_push: Instant::now(),
             last_cursor_clip_active: false,
             drag_state: None,
+            monitor_view: MonitorViewState::default(),
             status_banner: "Ready".to_string(),
             clipboard: arboard::Clipboard::new().ok(),
         })
@@ -464,6 +485,10 @@ impl StudioApp {
                 signal_locked: cap.signal_locked,
                 connected_operators: self.server.connected_operators(),
             },
+            hot_record: self.whisper.snapshot(
+                self.hot_recorder.is_recording(),
+                self.hot_recorder.elapsed_secs(),
+            ),
         }
     }
 
@@ -476,8 +501,52 @@ impl StudioApp {
             self.node_config.clean_feed_hotkey.clone(),
             self.node_config.talkback_hotkey.clone(),
             self.audio_engine.talkback_push_to_talk(),
+            self.node_config.hot_record_hotkey.clone(),
             self.recording_hotkey.is_some(),
         );
+    }
+
+    fn toggle_hot_record(&mut self) {
+        if self.hot_recorder.is_recording() {
+            self.hot_recorder
+                .stop_async(&self.video_capture, &self.audio_engine);
+            self.status_banner = "Stopping recording & finalizing…".to_string();
+        } else {
+            match self
+                .hot_recorder
+                .start(&self.video_capture, &self.audio_engine)
+            {
+                Ok(path) => {
+                    self.status_banner = format!("Recording raw feed → {}", path.display());
+                }
+                Err(e) => {
+                    self.status_banner = format!("Record start failed: {e}");
+                }
+            }
+        }
+    }
+
+    fn apply_whisper_config(
+        &mut self,
+        model_id: String,
+        custom_model_path: Option<String>,
+        language: String,
+        use_cuda: bool,
+        auto_transcribe: bool,
+    ) {
+        self.node_config.whisper_model_id = model_id.clone();
+        self.node_config.whisper_custom_model_path = custom_model_path.clone();
+        self.node_config.whisper_language = language.clone();
+        self.node_config.whisper_use_cuda = use_cuda;
+        self.node_config.whisper_auto_transcribe = auto_transcribe;
+        self.save_config();
+        self.whisper.configure(WhisperConfig {
+            model_id,
+            custom_model_path,
+            language,
+            use_cuda,
+            auto_transcribe,
+        });
     }
 
     fn process_global_hotkeys(&mut self) {
@@ -502,6 +571,10 @@ impl StudioApp {
                     self.audio_engine.set_talkback_ptt(
                         self.ui_ptt_held || self.hotkey_ptt_held || self.remote_ptt_held,
                     );
+                    dirty = true;
+                }
+                HotkeyAction::ToggleHotRecord => {
+                    self.toggle_hot_record();
                     dirty = true;
                 }
             }
@@ -692,6 +765,38 @@ impl StudioApp {
                     self.clean_feed_bypass = bypass;
                     state_dirty = true;
                 }
+                ClientMessage::ToggleHotRecord => {
+                    self.toggle_hot_record();
+                    state_dirty = true;
+                }
+                ClientMessage::SetWhisperConfig {
+                    model_id,
+                    custom_model_path,
+                    language,
+                    use_cuda,
+                    auto_transcribe,
+                } => {
+                    self.apply_whisper_config(
+                        model_id,
+                        custom_model_path,
+                        language,
+                        use_cuda,
+                        auto_transcribe,
+                    );
+                    state_dirty = true;
+                }
+                ClientMessage::DownloadWhisperModel(model_id) => {
+                    self.whisper.download_model(model_id);
+                    state_dirty = true;
+                }
+                ClientMessage::DownloadWhisperRuntime { cuda } => {
+                    self.whisper.download_runtime(cuda);
+                    state_dirty = true;
+                }
+                ClientMessage::ClearTranscriptHistory => {
+                    self.whisper.clear_history();
+                    state_dirty = true;
+                }
                 ClientMessage::UpsertOverlay(mut spec) => {
                     spec.transform = spec.transform.clamped();
                     if let Some(existing) = self.overlays.iter_mut().find(|o| o.id == spec.id) {
@@ -702,12 +807,19 @@ impl StudioApp {
                     state_dirty = true;
                 }
                 ClientMessage::RemoveOverlay(id) => {
-                    self.overlays.retain(|o| o.id != id);
-                    self.local_window_targets.lock().unwrap().remove(&id);
-                    if self.selected_overlay == Some(id) {
-                        self.selected_overlay = None;
+                    let is_locked = self
+                        .overlays
+                        .iter()
+                        .find(|o| o.id == id)
+                        .is_some_and(|o| o.transform.locked);
+                    if !is_locked {
+                        self.overlays.retain(|o| o.id != id);
+                        self.local_window_targets.lock().unwrap().remove(&id);
+                        if self.selected_overlay == Some(id) {
+                            self.selected_overlay = None;
+                        }
+                        state_dirty = true;
                     }
-                    state_dirty = true;
                 }
                 ClientMessage::UploadImage {
                     overlay_id,
@@ -788,6 +900,33 @@ impl StudioApp {
                 y: 0.08,
                 width: 0.34,
                 height: 0.14,
+                z_index: (self.overlays.len() as i32 + 1) * 10,
+                ..Default::default()
+            },
+        };
+        self.overlays.push(spec);
+        self.selected_overlay = Some(id);
+        self.push_state_now();
+    }
+
+    fn add_transcript_overlay(&mut self, text: String) {
+        let id = Uuid::new_v4();
+        let spec = OverlaySpec {
+            id,
+            name: format!("Transcript {}", self.overlays.len() + 1),
+            kind: OverlayKind::Text {
+                content: text,
+                font_size: 32.0,
+                text_color: [255, 255, 255, 255],
+                bg_color: [11, 11, 12, 215],
+                padding: 14.0,
+                align: TextAlign::Auto,
+            },
+            transform: OverlayTransform {
+                x: 0.10,
+                y: 0.76,
+                width: 0.80,
+                height: 0.16,
                 z_index: (self.overlays.len() as i32 + 1) * 10,
                 ..Default::default()
             },
@@ -953,7 +1092,7 @@ impl StudioApp {
         // 3. Re-rasterize changed text overlays and prune deleted textures
         compositor.sync_overlays(device, queue, &self.overlays);
 
-        // 4. Render crisp physical-pixel local monitor target (Display 1)
+        // 4. Render crisp physical-pixel local monitor target (Display 1 — applies Studio zoom/pan ONLY)
         if let Some(monitor) = self.local_monitor.as_ref() {
             let mut mon_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("local-monitor-encoder"),
@@ -966,11 +1105,12 @@ impl StudioApp {
                 &self.overlays,
                 !self.clean_feed_bypass,
                 false,
+                self.monitor_view.uv_rect(),
             );
             queue.submit(Some(mon_encoder.finish()));
         }
 
-        // 5. Render Clean Fullscreen Projector (Display 2) — ZERO UI, lowest latency
+        // 5. Render Clean Fullscreen Projector (Display 2) — ZERO UI, ZERO zoom, lowest latency
         if let Some(pwin) = self.projector_win.as_ref() {
             match pwin.surface.get_current_texture() {
                 Ok(output) => {
@@ -988,6 +1128,7 @@ impl StudioApp {
                         &self.overlays,
                         !self.clean_feed_bypass,
                         true,
+                        [0.0, 0.0, 1.0, 1.0],
                     );
                     queue.submit(Some(enc.finish()));
                     output.present();
@@ -1016,6 +1157,7 @@ impl StudioApp {
                     &self.overlays,
                     !self.clean_feed_bypass,
                     false,
+                    [0.0, 0.0, 1.0, 1.0],
                 );
                 preview.enqueue_copy(&mut preview_encoder);
                 queue.submit(Some(preview_encoder.finish()));
@@ -1096,6 +1238,10 @@ impl StudioApp {
         let mut need_add_text = false;
         let mut need_paste_img = false;
         let mut need_load_img = false;
+        let mut need_toggle_record = false;
+        let mut need_browse_whisper_model = false;
+        let mut pending_whisper_cfg: Option<(String, Option<String>, String, bool, bool)> = None;
+        let mut pending_transcript_overlay: Option<String> = None;
 
         let cf_hk_label = self
             .node_config
@@ -1106,6 +1252,12 @@ impl StudioApp {
         let tb_hk_label = self
             .node_config
             .talkback_hotkey
+            .as_ref()
+            .map(|b| b.display_label())
+            .unwrap_or_default();
+        let hr_hk_label = self
+            .node_config
+            .hot_record_hotkey
             .as_ref()
             .map(|b| b.display_label())
             .unwrap_or_default();
@@ -1122,6 +1274,9 @@ impl StudioApp {
                             HotkeySlot::Talkback => {
                                 self.node_config.talkback_hotkey = Some(binding);
                             }
+                            HotkeySlot::HotRecord => {
+                                self.node_config.hot_record_hotkey = Some(binding);
+                            }
                         }
                         need_config_save = true;
                     }
@@ -1137,6 +1292,9 @@ impl StudioApp {
                     self.clean_feed_bypass = !self.clean_feed_bypass;
                     need_state_push = true;
                 }
+                if ctx.input(|i| i.key_pressed(egui::Key::Num0)) {
+                    self.monitor_view.reset();
+                }
                 if ctx.input(|i| i.key_pressed(egui::Key::H)) {
                     if let Some(sel_id) = self.selected_overlay {
                         if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == sel_id) {
@@ -1145,11 +1303,30 @@ impl StudioApp {
                         }
                     }
                 }
+                if ctx.input(|i| i.key_pressed(egui::Key::L)) {
+                    if let Some(sel_id) = self.selected_overlay {
+                        if let Some(ov) = self.overlays.iter_mut().find(|o| o.id == sel_id) {
+                            ov.transform.locked = !ov.transform.locked;
+                            need_state_push = true;
+                        }
+                    }
+                }
                 if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
-                    if let Some(sel_id) = self.selected_overlay.take() {
-                        self.overlays.retain(|o| o.id != sel_id);
-                        self.local_window_targets.lock().unwrap().remove(&sel_id);
-                        need_state_push = true;
+                    if let Some(sel_id) = self.selected_overlay {
+                        let is_locked = self
+                            .overlays
+                            .iter()
+                            .find(|o| o.id == sel_id)
+                            .is_some_and(|o| o.transform.locked);
+                        if is_locked {
+                            self.status_banner =
+                                "Overlay is locked — unlock it (L) before deleting".into();
+                        } else {
+                            self.selected_overlay = None;
+                            self.overlays.retain(|o| o.id != sel_id);
+                            self.local_window_targets.lock().unwrap().remove(&sel_id);
+                            need_state_push = true;
+                        }
                     }
                 }
             }
@@ -1187,6 +1364,16 @@ impl StudioApp {
                                 {
                                     self.clean_feed_bypass = !self.clean_feed_bypass;
                                     need_state_push = true;
+                                }
+                                if hot_record_top_button(
+                                    ui,
+                                    self.hot_recorder.is_recording(),
+                                    self.hot_recorder.elapsed_secs(),
+                                    &hr_hk_label,
+                                )
+                                .clicked()
+                                {
+                                    need_toggle_record = true;
                                 }
 
                                 bar_divider(ui);
@@ -1317,9 +1504,11 @@ impl StudioApp {
                                         let selected = self.selected_overlay == Some(ov.id);
                                         match layer_row(
                                             ui,
+                                            ov.id,
                                             &ov.name,
                                             overlay_kind_tag(&ov.kind),
                                             ov.transform.visible,
+                                            ov.transform.locked,
                                             selected,
                                         ) {
                                             LayerRowAction::Select => {
@@ -1329,8 +1518,14 @@ impl StudioApp {
                                                 ov.transform.visible = !ov.transform.visible;
                                                 need_state_push = true;
                                             }
+                                            LayerRowAction::ToggleLock => {
+                                                ov.transform.locked = !ov.transform.locked;
+                                                need_state_push = true;
+                                            }
                                             LayerRowAction::Delete => {
-                                                remove_id = Some(ov.id);
+                                                if !ov.transform.locked {
+                                                    remove_id = Some(ov.id);
+                                                }
                                             }
                                             LayerRowAction::None => {}
                                         }
@@ -1749,6 +1944,57 @@ impl StudioApp {
 
                         ui.add_space(10.0);
 
+                        // Hot Recording & Offline Whisper Large
+                        let hr_state = self.whisper.snapshot(
+                            self.hot_recorder.is_recording(),
+                            self.hot_recorder.elapsed_secs(),
+                        );
+                        match hot_record_whisper_card(ui, &hr_state, &hr_hk_label, true) {
+                            HotRecordUiAction::None => {}
+                            HotRecordUiAction::ToggleRecord => {
+                                need_toggle_record = true;
+                            }
+                            HotRecordUiAction::UpdateConfig {
+                                model_id,
+                                custom_model_path,
+                                language,
+                                use_cuda,
+                                auto_transcribe,
+                            } => {
+                                pending_whisper_cfg = Some((
+                                    model_id,
+                                    custom_model_path,
+                                    language,
+                                    use_cuda,
+                                    auto_transcribe,
+                                ));
+                            }
+                            HotRecordUiAction::DownloadModel(id) => {
+                                self.whisper.download_model(id);
+                                need_state_push = true;
+                            }
+                            HotRecordUiAction::DownloadRuntime { cuda } => {
+                                self.whisper.download_runtime(cuda);
+                                need_state_push = true;
+                            }
+                            HotRecordUiAction::BrowseLocalModel => {
+                                need_browse_whisper_model = true;
+                            }
+                            HotRecordUiAction::CopyText(text) => {
+                                ctx.copy_text(text);
+                                self.status_banner = "Copied transcript to clipboard".into();
+                            }
+                            HotRecordUiAction::AddTextOverlay(text) => {
+                                pending_transcript_overlay = Some(text);
+                            }
+                            HotRecordUiAction::ClearHistory => {
+                                self.whisper.clear_history();
+                                need_state_push = true;
+                            }
+                        }
+
+                        ui.add_space(10.0);
+
                         // Global System-Wide Hotkeys
                         let hk_status = self.hotkeys.status();
                         section_card(
@@ -1801,6 +2047,25 @@ impl StudioApp {
                                     }
                                     HotkeyRowAction::None => {}
                                 }
+                                match hotkey_row(
+                                    ui,
+                                    "Hot record",
+                                    self.node_config.hot_record_hotkey.as_ref(),
+                                    self.recording_hotkey == Some(HotkeySlot::HotRecord),
+                                    hk_status.hot_record_active,
+                                    hk_status.hot_record_error.as_deref(),
+                                ) {
+                                    HotkeyRowAction::StartRecord => {
+                                        self.recording_hotkey = Some(HotkeySlot::HotRecord);
+                                        need_hotkey_sync = true;
+                                    }
+                                    HotkeyRowAction::Clear => {
+                                        self.node_config.hot_record_hotkey = None;
+                                        need_config_save = true;
+                                        need_hotkey_sync = true;
+                                    }
+                                    HotkeyRowAction::None => {}
+                                }
                             },
                         );
 
@@ -1839,6 +2104,8 @@ impl StudioApp {
                         &mut self.overlays,
                         &mut self.selected_overlay,
                         &mut self.drag_state,
+                        &mut self.monitor_view,
+                        true,
                         &telemetry,
                         "Initializing program monitor",
                         "Starting GPU compositor",
@@ -1914,8 +2181,45 @@ impl StudioApp {
         if need_hotkey_sync {
             self.sync_hotkeys();
         }
+        if need_toggle_record {
+            self.toggle_hot_record();
+            need_state_push = true;
+        }
+        if let Some((model_id, custom_model_path, language, use_cuda, auto_transcribe)) =
+            pending_whisper_cfg
+        {
+            self.apply_whisper_config(
+                model_id,
+                custom_model_path,
+                language,
+                use_cuda,
+                auto_transcribe,
+            );
+            need_state_push = true;
+        }
         if need_add_text {
             self.add_text_overlay();
+        }
+        if let Some(text) = pending_transcript_overlay {
+            self.add_transcript_overlay(text);
+        }
+        if need_browse_whisper_model {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("GGML Whisper Model", &["bin"])
+                .pick_file()
+            {
+                let p = path.to_string_lossy().to_string();
+                let cur = self.whisper.config();
+                self.apply_whisper_config(
+                    cur.model_id,
+                    Some(p.clone()),
+                    cur.language,
+                    cur.use_cuda,
+                    cur.auto_transcribe,
+                );
+                self.status_banner = format!("Selected local Whisper model: {p}");
+                need_state_push = true;
+            }
         }
         if need_paste_img {
             self.paste_clipboard_image();
@@ -2057,6 +2361,10 @@ impl ApplicationHandler for StudioApp {
             }
             match event {
                 WindowEvent::CloseRequested => {
+                    if self.hot_recorder.is_recording() {
+                        self.hot_recorder
+                            .stop_async(&self.video_capture, &self.audio_engine);
+                    }
                     confine_cursor(None);
                     set_keep_awake(false);
                     event_loop.exit();
@@ -2096,6 +2404,22 @@ impl ApplicationHandler for StudioApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.process_global_hotkeys();
         self.process_network_commands(event_loop);
+        if let Some(rec) = self.hot_recorder.try_take_completed() {
+            let label = rec
+                .mp4_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| rec.wav_path.display().to_string());
+            if let Some(ref err) = rec.mp4_error {
+                self.status_banner = format!("Saved ({:.1}s) — {err}", rec.duration_secs);
+            } else {
+                self.status_banner = format!("Saved {label} ({:.1}s)", rec.duration_secs);
+            }
+            if self.node_config.whisper_auto_transcribe {
+                self.whisper.enqueue_transcription(rec);
+            }
+            self.push_state_now();
+        }
         if self.remote_ptt_held && self.server.connected_operators() == 0 {
             self.remote_ptt_held = false;
             self.audio_engine

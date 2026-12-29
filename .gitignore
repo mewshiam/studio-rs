@@ -1,5 +1,8 @@
 /target
 config.json
+operator_config.json
+/recordings/
+/whisper/
 *.log
 .DS_Store
 Thumbs.db

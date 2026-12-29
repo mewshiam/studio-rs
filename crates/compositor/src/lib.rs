@@ -470,7 +470,19 @@ impl Compositor {
         overlays: &[OverlaySpec],
         include_overlays: bool,
         projector_only_filter: bool,
+        view_uv: [f32; 4],
     ) {
+        let vw = (view_uv[2] - view_uv[0]).max(0.01);
+        let vh = (view_uv[3] - view_uv[1]).max(0.01);
+        let project = |r: [f32; 4]| -> [f32; 4] {
+            [
+                (r[0] - view_uv[0]) / vw,
+                (r[1] - view_uv[1]) / vh,
+                r[2] / vw,
+                r[3] / vh,
+            ]
+        };
+
         // Compute aspect-ratio preserving video rect inside target_size
         let video_rect = if self.video_width > 0 && self.video_height > 0 && target_size.0 > 0 && target_size.1 > 0 {
             let src_ar = self.video_width as f32 / self.video_height as f32;
@@ -485,10 +497,11 @@ impl Compositor {
         } else {
             [0.0, 0.0, 1.0, 1.0]
         };
+        let proj_video = project(video_rect);
 
         let video_supersample = if self.video_width as f32
-            > (target_size.0 as f32 * video_rect[2]) * 1.05
-            || self.video_height as f32 > (target_size.1 as f32 * video_rect[3]) * 1.05
+            > (target_size.0 as f32 * proj_video[2]) * 1.05
+            || self.video_height as f32 > (target_size.1 as f32 * proj_video[3]) * 1.05
         {
             1.0
         } else {
@@ -496,7 +509,7 @@ impl Compositor {
         };
 
         let video_uniform = QuadUniform {
-            rect: video_rect,
+            rect: proj_video,
             uv_crop: [0.0, 0.0, 1.0, 1.0],
             opacity: 1.0,
             supersample: video_supersample,
@@ -534,15 +547,16 @@ impl Compositor {
         for spec in &sorted {
             if let Some(ov) = self.overlays.get(&spec.id) {
                 let t = spec.transform.clone().clamped();
-                let ov_supersample = if (ov.width as f32) > (target_size.0 as f32 * t.width) * 1.05
-                    || (ov.height as f32) > (target_size.1 as f32 * t.height) * 1.05
+                let proj_ov = project([t.x, t.y, t.width, t.height]);
+                let ov_supersample = if (ov.width as f32) > (target_size.0 as f32 * proj_ov[2]) * 1.05
+                    || (ov.height as f32) > (target_size.1 as f32 * proj_ov[3]) * 1.05
                 {
                     1.0
                 } else {
                     0.0
                 };
                 let u = QuadUniform {
-                    rect: [t.x, t.y, t.width, t.height],
+                    rect: proj_ov,
                     uv_crop: [t.crop[0], t.crop[1], 1.0 - t.crop[2], 1.0 - t.crop[3]],
                     opacity: t.opacity,
                     supersample: ov_supersample,

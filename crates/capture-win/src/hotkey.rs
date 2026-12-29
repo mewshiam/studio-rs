@@ -14,12 +14,14 @@ use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_H
 
 const ID_CLEAN_FEED: i32 = 1;
 const ID_TALKBACK: i32 = 2;
+const ID_HOT_RECORD: i32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyAction {
     ToggleCleanFeed,
     ToggleTalkback,
     TalkbackPttChanged(bool),
+    ToggleHotRecord,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -28,6 +30,8 @@ pub struct HotkeyStatus {
     pub clean_feed_error: Option<String>,
     pub talkback_active: bool,
     pub talkback_error: Option<String>,
+    pub hot_record_active: bool,
+    pub hot_record_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +39,7 @@ struct DesiredHotkeys {
     clean_feed: Option<HotkeyBinding>,
     talkback: Option<HotkeyBinding>,
     talkback_ptt: bool,
+    hot_record: Option<HotkeyBinding>,
     suspended: bool,
 }
 
@@ -52,12 +57,14 @@ impl GlobalHotkeyManager {
         clean_feed: Option<HotkeyBinding>,
         talkback: Option<HotkeyBinding>,
         talkback_ptt: bool,
+        hot_record: Option<HotkeyBinding>,
         wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let desired = Arc::new(Mutex::new(DesiredHotkeys {
             clean_feed,
             talkback,
             talkback_ptt,
+            hot_record,
             suspended: false,
         }));
         let revision = Arc::new(AtomicU64::new(1));
@@ -92,12 +99,14 @@ impl GlobalHotkeyManager {
         clean_feed: Option<HotkeyBinding>,
         talkback: Option<HotkeyBinding>,
         talkback_ptt: bool,
+        hot_record: Option<HotkeyBinding>,
         suspended: bool,
     ) {
         let next = DesiredHotkeys {
             clean_feed,
             talkback,
             talkback_ptt,
+            hot_record,
             suspended,
         };
         let mut g = self.desired.lock().unwrap();
@@ -181,6 +190,7 @@ fn hotkey_thread(
     let mut applied_rev = 0u64;
     let mut cf_registered = false;
     let mut tb_registered = false;
+    let mut hr_registered = false;
     let mut active_ptt: Option<(HotkeyBinding, u32)> = None;
     let mut ptt_was_down = false;
 
@@ -198,6 +208,10 @@ fn hotkey_thread(
                 if tb_registered {
                     let _ = UnregisterHotKey(HWND::default(), ID_TALKBACK);
                     tb_registered = false;
+                }
+                if hr_registered {
+                    let _ = UnregisterHotKey(HWND::default(), ID_HOT_RECORD);
+                    hr_registered = false;
                 }
             }
 
@@ -290,6 +304,44 @@ fn hotkey_thread(
                         }
                     }
                 }
+
+                if let Some(ref hr) = cfg.hot_record {
+                    match hr.to_win32_vk() {
+                        Some(vk) => {
+                            let res = unsafe {
+                                RegisterHotKey(
+                                    HWND::default(),
+                                    ID_HOT_RECORD,
+                                    binding_modifiers(hr),
+                                    vk,
+                                )
+                            };
+                            match res {
+                                Ok(()) => {
+                                    hr_registered = true;
+                                    next_status.hot_record_active = true;
+                                    info!(
+                                        "Registered global Hot Record hotkey: {}",
+                                        hr.display_label()
+                                    );
+                                }
+                                Err(e) => {
+                                    let msg = format!(
+                                        "{} in use or blocked ({})",
+                                        hr.display_label(),
+                                        e.message()
+                                    );
+                                    warn!("Failed to register Hot Record hotkey: {msg}");
+                                    next_status.hot_record_error = Some(msg);
+                                }
+                            }
+                        }
+                        None => {
+                            next_status.hot_record_error =
+                                Some(format!("Unsupported key: {}", hr.key));
+                        }
+                    }
+                }
             }
 
             if ptt_was_down && next_ptt.is_none() {
@@ -308,6 +360,7 @@ fn hotkey_thread(
                     match msg.wParam.0 as i32 {
                         ID_CLEAN_FEED => emit(&tx, &wake_cb, HotkeyAction::ToggleCleanFeed),
                         ID_TALKBACK => emit(&tx, &wake_cb, HotkeyAction::ToggleTalkback),
+                        ID_HOT_RECORD => emit(&tx, &wake_cb, HotkeyAction::ToggleHotRecord),
                         _ => {}
                     }
                 }
@@ -335,6 +388,9 @@ fn hotkey_thread(
         }
         if tb_registered {
             let _ = UnregisterHotKey(HWND::default(), ID_TALKBACK);
+        }
+        if hr_registered {
+            let _ = UnregisterHotKey(HWND::default(), ID_HOT_RECORD);
         }
     }
 }

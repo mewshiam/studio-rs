@@ -168,6 +168,8 @@ pub struct VideoCaptureHandle {
     height: Arc<AtomicU32>,
     signal_locked: Arc<AtomicBool>,
     format_label: Arc<Mutex<String>>,
+    recorder_active: Arc<AtomicBool>,
+    recorder_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<VideoFrame>>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -182,6 +184,9 @@ impl VideoCaptureHandle {
         let height = Arc::new(AtomicU32::new(0));
         let signal_locked = Arc::new(AtomicBool::new(false));
         let format_label = Arc::new(Mutex::new("NONE".to_string()));
+        let recorder_active = Arc::new(AtomicBool::new(false));
+        let recorder_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<VideoFrame>>>> =
+            Arc::new(Mutex::new(None));
 
         let latest_c = Arc::clone(&latest);
         let desired_c = Arc::clone(&desired_device);
@@ -192,6 +197,8 @@ impl VideoCaptureHandle {
         let h_c = Arc::clone(&height);
         let lock_c = Arc::clone(&signal_locked);
         let fmt_c = Arc::clone(&format_label);
+        let rec_active_c = Arc::clone(&recorder_active);
+        let rec_tx_c = Arc::clone(&recorder_tx);
 
         let thread = std::thread::Builder::new()
             .name("capture-video".into())
@@ -216,6 +223,8 @@ impl VideoCaptureHandle {
                             &h_c,
                             &lock_c,
                             &fmt_c,
+                            &rec_active_c,
+                            &rec_tx_c,
                             &mut seq,
                         );
                     } else {
@@ -229,6 +238,8 @@ impl VideoCaptureHandle {
                             &h_c,
                             &lock_c,
                             &fmt_c,
+                            &rec_active_c,
+                            &rec_tx_c,
                             &mut seq,
                         ) {
                             Ok(()) => {}
@@ -260,8 +271,16 @@ impl VideoCaptureHandle {
             height,
             signal_locked,
             format_label,
+            recorder_active,
+            recorder_tx,
             thread: Some(thread),
         }
+    }
+
+    pub fn set_recorder_sink(&self, sink: Option<std::sync::mpsc::SyncSender<VideoFrame>>) {
+        let active = sink.is_some();
+        *self.recorder_tx.lock().unwrap() = sink;
+        self.recorder_active.store(active, Ordering::Release);
     }
 
     pub fn select_device(&self, device_id: String) {
@@ -317,6 +336,8 @@ fn run_test_pattern(
     h_out: &Arc<AtomicU32>,
     signal_locked: &Arc<AtomicBool>,
     fmt_out: &Arc<Mutex<String>>,
+    recorder_active: &Arc<AtomicBool>,
+    recorder_tx: &Arc<Mutex<Option<std::sync::mpsc::SyncSender<VideoFrame>>>>,
     seq: &mut u64,
 ) {
     let width: u32 = 1920;
@@ -393,15 +414,23 @@ fn run_test_pattern(
 
         *seq += 1;
         tick = tick.wrapping_add(1);
+        let frame = VideoFrame {
+            width,
+            height,
+            format: PixelFormat::Rgba8,
+            data: buf,
+            captured_at: Instant::now(),
+            sequence: *seq,
+        };
+        if recorder_active.load(Ordering::Relaxed) {
+            if let Ok(guard) = recorder_tx.try_lock() {
+                if let Some(ref tx) = *guard {
+                    let _ = tx.try_send(frame.clone());
+                }
+            }
+        }
         if let Ok(mut guard) = latest.lock() {
-            *guard = Some(VideoFrame {
-                width,
-                height,
-                format: PixelFormat::Rgba8,
-                data: buf,
-                captured_at: Instant::now(),
-                sequence: *seq,
-            });
+            *guard = Some(frame);
         }
 
         fps_count += 1;
@@ -434,6 +463,8 @@ fn run_mf_capture(
     h_out: &Arc<AtomicU32>,
     signal_locked: &Arc<AtomicBool>,
     fmt_out: &Arc<Mutex<String>>,
+    recorder_active: &Arc<AtomicBool>,
+    recorder_tx: &Arc<Mutex<Option<std::sync::mpsc::SyncSender<VideoFrame>>>>,
     seq: &mut u64,
 ) -> anyhow::Result<()> {
     unsafe {
@@ -544,15 +575,23 @@ fn run_mf_capture(
 
             *seq += 1;
             signal_locked.store(true, Ordering::Relaxed);
+            let frame = VideoFrame {
+                width,
+                height,
+                format,
+                data,
+                captured_at: Instant::now(),
+                sequence: *seq,
+            };
+            if recorder_active.load(Ordering::Relaxed) {
+                if let Ok(guard) = recorder_tx.try_lock() {
+                    if let Some(ref tx) = *guard {
+                        let _ = tx.try_send(frame.clone());
+                    }
+                }
+            }
             if let Ok(mut guard) = latest.lock() {
-                *guard = Some(VideoFrame {
-                    width,
-                    height,
-                    format,
-                    data,
-                    captured_at: Instant::now(),
-                    sequence: *seq,
-                });
+                *guard = Some(frame);
             }
 
             fps_count += 1;
