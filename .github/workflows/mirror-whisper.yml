@@ -1,0 +1,110 @@
+name: Mirror Whisper Models & Runtimes
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Re-upload existing assets
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    name: Mirror GGML models and Windows runtimes
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: whisper-models
+      FORCE: ${{ github.event.inputs.force }}
+    steps:
+      - name: Install zip and unzip
+        run: sudo apt-get update && sudo apt-get install -y zip unzip jq
+
+      - name: Ensure whisper-models release exists
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --title "Whisper Models & Windows Runtimes" \
+              --notes "Mirrored GGML models and clean Windows x64 CUDA/CPU runtimes for studio-rs." \
+              --latest=false
+          fi
+
+      - name: Mirror GGML models and clean Windows runtimes
+        run: |
+          set -euo pipefail
+          EXISTING="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' || true)"
+
+          should_upload() {
+            local name="$1"
+            if [ "${FORCE:-false}" = "true" ]; then
+              return 0
+            fi
+            if printf '%s\n' "$EXISTING" | grep -Fxq "$name"; then
+              echo "Skipping already-uploaded asset: $name"
+              return 1
+            fi
+            return 0
+          }
+
+          mirror_model() {
+            local filename="$1"
+            local url="$2"
+            if ! should_upload "$filename"; then
+              return 0
+            fi
+            echo "=== Downloading $filename ==="
+            curl -fL --retry 3 --retry-delay 5 -o "$filename" "$url"
+            local size
+            size="$(stat -c%s "$filename")"
+            echo "$filename size: $size bytes"
+            if [ "$size" -lt 52428800 ]; then
+              echo "ERROR: $filename is unexpectedly small ($size bytes)" >&2
+              exit 1
+            fi
+            echo "=== Uploading $filename ==="
+            gh release upload "$RELEASE_TAG" "$filename" --clobber
+            rm -f "$filename"
+            df -h .
+          }
+
+          mirror_runtime() {
+            local out_zip="$1"
+            local url="$2"
+            if ! should_upload "$out_zip"; then
+              return 0
+            fi
+            echo "=== Downloading runtime archive for $out_zip ==="
+            rm -rf rt_work rt_stage
+            mkdir -p rt_work rt_stage
+            curl -fL --retry 3 --retry-delay 5 -o rt_work/raw.zip "$url"
+            unzip -q rt_work/raw.zip -d rt_work/extracted
+            find rt_work/extracted -type f \( -name 'whisper-server.exe' -o -name 'whisper-cli.exe' -o -name '*.dll' \) -exec cp -f {} rt_stage/ \;
+            ls -la rt_stage
+            if [ ! -f rt_stage/whisper-server.exe ]; then
+              echo "ERROR: whisper-server.exe not found in $url" >&2
+              exit 1
+            fi
+            zip -j -9 "$out_zip" rt_stage/*
+            echo "=== Uploading $out_zip ==="
+            gh release upload "$RELEASE_TAG" "$out_zip" --clobber
+            rm -rf rt_work rt_stage "$out_zip"
+            df -h .
+          }
+
+          # 5 HuggingFace GGML models
+          mirror_model "ggml-small-q5_1.bin" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
+          mirror_model "ggml-medium-q5_0.bin" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin"
+          mirror_model "ggml-large-v3-turbo-q5_0.bin" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
+          mirror_model "ggml-large-v3-q5_0.bin" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin"
+          mirror_model "ggml-large-v3-turbo.bin" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
+
+          # 2 clean repacked Windows x64 runtimes from ggml-org/whisper.cpp b5907
+          mirror_runtime "whisper-runtime-cpu-x64.zip" "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip"
+          mirror_runtime "whisper-runtime-cuda12-x64.zip" "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-win-cuda-12.4.0-x64.zip"
+
+          echo "=== Final whisper-models assets ==="
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | "\(.name)\t\(.size)"'
