@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
       RELEASE_TAG: whisper-models
       FORCE: ${{ github.event.inputs.force }}
     steps:
