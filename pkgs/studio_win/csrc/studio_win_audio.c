@@ -780,7 +780,6 @@ void studio_win_talkback_configure(
     atomic_set_f32(&g_tb_duck_bits, ducking);
     InterlockedExchange(&g_tb_en, enabled ? 1 : 0);
     InterlockedExchange(&g_tb_ptt_mode, ptt_mode ? 1 : 0);
-    InterlockedExchange(&g_tb_live_out, tb_is_live() ? 1 : 0);
 
     bool need_restart = false;
     char ti[256], to[256];
@@ -792,6 +791,7 @@ void studio_win_talkback_configure(
         strncpy_s(g_tb_out, sizeof(g_tb_out), to, _TRUNCATE);
         need_restart = true;
     }
+    InterlockedExchange(&g_tb_live_out, tb_is_live() ? 1 : 0);
     LeaveCriticalSection(&g_aud_cs);
     if (need_restart) InterlockedIncrement(&g_aud_cfg_rev);
 }

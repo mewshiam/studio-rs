@@ -27,7 +27,7 @@ test "audio monitors and compositor" {
         let _ = list_audio_inputs()
         let _ = list_audio_outputs()
         configure_audio(.None, .None, true, 1.0, false, .None, true, 0.8, false)
-        configure_talkback(.None, .None, true, false, 1.0, 0.5)
+        configure_talkback(.Some("Test Mic"), .None, true, false, 1.0, 0.5)
         let peaks = audio_peaks()
         assert peaks.talkback_live
         let _ = list_monitors()
