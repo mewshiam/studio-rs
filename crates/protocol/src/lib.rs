@@ -293,6 +293,82 @@ pub struct HotRecordState {
     pub models: Vec<WhisperModelInfo>,
     pub latest_transcript: Option<TranscriptEntry>,
     pub recent_transcripts: Vec<TranscriptEntry>,
+    #[serde(default)]
+    pub full_recording: bool,
+    #[serde(default)]
+    pub full_recording_elapsed_secs: f32,
+    #[serde(default)]
+    pub auto_full_record: bool,
+    #[serde(default)]
+    pub full_recording_status: String,
+    #[serde(default)]
+    pub full_recording_last_path: Option<String>,
+}
+
+fn default_recordings_dir() -> String {
+    "recordings".to_string()
+}
+
+fn default_screenshots_dir() -> String {
+    "screenshots".to_string()
+}
+
+fn default_whisper_dir() -> String {
+    "whisper".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoragePaths {
+    #[serde(default = "default_recordings_dir")]
+    pub recordings_dir: String,
+    #[serde(default = "default_screenshots_dir")]
+    pub screenshots_dir: String,
+    #[serde(default = "default_whisper_dir")]
+    pub whisper_dir: String,
+}
+
+impl Default for StoragePaths {
+    fn default() -> Self {
+        Self {
+            recordings_dir: default_recordings_dir(),
+            screenshots_dir: default_screenshots_dir(),
+            whisper_dir: default_whisper_dir(),
+        }
+    }
+}
+
+impl StoragePaths {
+    pub fn normalized(mut self) -> Self {
+        let r = self.recordings_dir.trim();
+        self.recordings_dir = if r.is_empty() {
+            default_recordings_dir()
+        } else {
+            r.to_string()
+        };
+        let s = self.screenshots_dir.trim();
+        self.screenshots_dir = if s.is_empty() {
+            default_screenshots_dir()
+        } else {
+            s.to_string()
+        };
+        let w = self.whisper_dir.trim();
+        self.whisper_dir = if w.is_empty() {
+            default_whisper_dir()
+        } else {
+            w.to_string()
+        };
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenshotEntry {
+    pub id: Uuid,
+    pub timestamp_label: String,
+    pub filename: String,
+    pub file_path: String,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -317,6 +393,19 @@ pub struct NodeStateSnapshot {
     pub talkback_ducking: f32,
     pub talkback_peak_level: f32,
 
+    #[serde(default)]
+    pub monitor_output: Option<String>,
+    #[serde(default)]
+    pub monitor_enabled: bool,
+    #[serde(default)]
+    pub monitor_gain: f32,
+    #[serde(default)]
+    pub monitor_muted: bool,
+    #[serde(default)]
+    pub talkback_output: Option<String>,
+    #[serde(default)]
+    pub record_audio_input: Option<String>,
+
     pub monitors: Vec<MonitorInfo>,
     pub projector_monitor_index: usize,
     pub projector_enabled: bool,
@@ -330,6 +419,10 @@ pub struct NodeStateSnapshot {
 
     #[serde(default)]
     pub hot_record: HotRecordState,
+    #[serde(default)]
+    pub storage_paths: StoragePaths,
+    #[serde(default)]
+    pub screenshots: Vec<ScreenshotEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -345,14 +438,20 @@ pub enum ClientMessage {
         passthrough: bool,
         gain: f32,
         muted: bool,
+        monitor_output: Option<String>,
+        monitor_enabled: bool,
+        monitor_gain: f32,
+        monitor_muted: bool,
     },
     SetTalkbackConfig {
         input: Option<String>,
+        output: Option<String>,
         enabled: bool,
         push_to_talk: bool,
         gain: f32,
         ducking: f32,
     },
+    SetRecordAudioInput(Option<String>),
     SetTalkbackPtt(bool),
     SetProjector {
         enabled: bool,
@@ -362,6 +461,8 @@ pub enum ClientMessage {
     },
     SetCleanFeedBypass(bool),
     ToggleHotRecord,
+    ToggleFullRecord,
+    SetAutoFullRecord(bool),
     SetWhisperConfig {
         model_id: String,
         custom_model_path: Option<String>,
@@ -374,6 +475,13 @@ pub enum ClientMessage {
         cuda: bool,
     },
     ClearTranscriptHistory,
+    SetStoragePaths(StoragePaths),
+    TakeScreenshot,
+    RequestScreenshotData {
+        id: Uuid,
+        copy_to_clipboard: bool,
+    },
+    ClearScreenshotHistory,
     UpsertOverlay(OverlaySpec),
     RemoveOverlay(OverlayId),
     UploadImage {
@@ -406,6 +514,11 @@ pub enum ServerMessage {
         height: u32,
         timestamp_ms: u64,
         jpeg_bytes: Vec<u8>,
+    },
+    ScreenshotData {
+        entry: ScreenshotEntry,
+        png_bytes: Vec<u8>,
+        copy_to_clipboard: bool,
     },
     Pong(u64),
 }
@@ -494,18 +607,26 @@ mod tests {
         )));
         roundtrip_client(ClientMessage::SetAudioConfig {
             input: Some("GameLink U3 Audio".into()),
-            output: None,
+            output: Some("User 1 Headphones".into()),
             passthrough: true,
             gain: 1.25,
             muted: false,
+            monitor_output: Some("Studio Speakers".into()),
+            monitor_enabled: true,
+            monitor_gain: 0.85,
+            monitor_muted: false,
         });
         roundtrip_client(ClientMessage::SetTalkbackConfig {
             input: Some("USB Mic".into()),
+            output: None,
             enabled: true,
             push_to_talk: false,
             gain: 1.1,
             ducking: 0.5,
         });
+        roundtrip_client(ClientMessage::SetRecordAudioInput(Some(
+            "GameLink U3 Audio".into(),
+        )));
         roundtrip_client(ClientMessage::SetTalkbackPtt(true));
         roundtrip_client(ClientMessage::SetProjector {
             enabled: true,
@@ -515,6 +636,8 @@ mod tests {
         });
         roundtrip_client(ClientMessage::SetCleanFeedBypass(true));
         roundtrip_client(ClientMessage::ToggleHotRecord);
+        roundtrip_client(ClientMessage::ToggleFullRecord);
+        roundtrip_client(ClientMessage::SetAutoFullRecord(true));
         roundtrip_client(ClientMessage::SetWhisperConfig {
             model_id: "large-v3-turbo-q5_0".into(),
             custom_model_path: None,
@@ -527,6 +650,17 @@ mod tests {
         ));
         roundtrip_client(ClientMessage::DownloadWhisperRuntime { cuda: true });
         roundtrip_client(ClientMessage::ClearTranscriptHistory);
+        roundtrip_client(ClientMessage::SetStoragePaths(StoragePaths {
+            recordings_dir: "D:\\Studio\\Rec".into(),
+            screenshots_dir: "D:\\Studio\\Shots".into(),
+            whisper_dir: "D:\\Studio\\Whisper".into(),
+        }));
+        roundtrip_client(ClientMessage::TakeScreenshot);
+        roundtrip_client(ClientMessage::RequestScreenshotData {
+            id,
+            copy_to_clipboard: true,
+        });
+        roundtrip_client(ClientMessage::ClearScreenshotHistory);
         roundtrip_client(ClientMessage::UpsertOverlay(OverlaySpec {
             id,
             name: "Title".into(),
@@ -623,6 +757,14 @@ mod tests {
             backend_used: "CUDA".into(),
             duration_secs: 12.5,
         };
+        let shot = ScreenshotEntry {
+            id: Uuid::new_v4(),
+            timestamp_label: "2026-12-30 05:00:00".into(),
+            filename: "shot_20261230_050000.png".into(),
+            file_path: "screenshots/shot_20261230_050000.png".into(),
+            width: 1920,
+            height: 1080,
+        };
         roundtrip_server(ServerMessage::AuthResult {
             ok: true,
             error: None,
@@ -635,6 +777,12 @@ mod tests {
             }],
             active_video_device: TEST_PATTERN_DEVICE_ID.into(),
             audio_gain: 1.0,
+            monitor_output: Some("Studio Speakers".into()),
+            monitor_enabled: true,
+            monitor_gain: 0.8,
+            monitor_muted: false,
+            talkback_output: Some("User 1 Headphones".into()),
+            record_audio_input: Some("GameLink U3 Audio".into()),
             hot_record: HotRecordState {
                 recording: true,
                 recording_elapsed_secs: 4.2,
@@ -655,8 +803,15 @@ mod tests {
                 }],
                 latest_transcript: Some(entry.clone()),
                 recent_transcripts: vec![entry],
+                full_recording: true,
+                full_recording_elapsed_secs: 12.0,
+                auto_full_record: true,
+                full_recording_status: "Recording full feed…".into(),
+                full_recording_last_path: Some("recordings/full_20261230_000000.mp4".into()),
                 ..Default::default()
             },
+            storage_paths: StoragePaths::default(),
+            screenshots: vec![shot.clone()],
             ..Default::default()
         }));
         roundtrip_server(ServerMessage::PreviewFrame {
@@ -664,6 +819,11 @@ mod tests {
             height: 540,
             timestamp_ms: 123456,
             jpeg_bytes: vec![9, 8, 7, 6],
+        });
+        roundtrip_server(ServerMessage::ScreenshotData {
+            entry: shot,
+            png_bytes: vec![137, 80, 78, 71],
+            copy_to_clipboard: true,
         });
         roundtrip_server(ServerMessage::Pong(999));
     }

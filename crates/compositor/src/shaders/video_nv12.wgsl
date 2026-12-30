@@ -44,10 +44,10 @@ fn sample_nv12(uv: vec2<f32>) -> vec3<f32> {
     let y_raw = textureSampleLevel(t_y, s_linear, uv, 0.0).r;
     let uv_raw = textureSampleLevel(t_uv, s_linear, uv, 0.0).rg;
 
-    // BT.709 limited-range NV12 -> RGB
+    // BT.709 limited-range NV12 -> RGB (Y: 16..235, Cb/Cr: 16..240)
     let y = max(0.0, (y_raw - 16.0 / 255.0) * (255.0 / 219.0));
-    let u = uv_raw.r - 0.5;
-    let v = uv_raw.g - 0.5;
+    let u = (uv_raw.r - 128.0 / 255.0) * (255.0 / 224.0);
+    let v = (uv_raw.g - 128.0 / 255.0) * (255.0 / 224.0);
 
     let r = y + 1.5748 * v;
     let g = y - 0.1873 * u - 0.4681 * v;

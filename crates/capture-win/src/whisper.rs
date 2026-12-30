@@ -16,9 +16,6 @@ use crate::recorder::CompletedRecording;
 
 pub const DEFAULT_WHISPER_MODEL_ID: &str = "large-v3-turbo-q5_0";
 const WHISPER_DIR: &str = "whisper";
-const MODELS_DIR: &str = "whisper/models";
-const CUDA_DIR: &str = "whisper/cuda";
-const CPU_DIR: &str = "whisper/cpu";
 const MAX_RECENT_TRANSCRIPTS: usize = 10;
 
 const MIRROR_BASE: &str = "https://github.com/mewshiam/studio-rs/releases/download/whisper-models";
@@ -128,6 +125,7 @@ pub struct WhisperConfig {
     pub language: String,
     pub use_cuda: bool,
     pub auto_transcribe: bool,
+    pub whisper_dir: String,
 }
 
 impl Default for WhisperConfig {
@@ -138,6 +136,7 @@ impl Default for WhisperConfig {
             language: "fa".to_string(),
             use_cuda: true,
             auto_transcribe: true,
+            whisper_dir: WHISPER_DIR.to_string(),
         }
     }
 }
@@ -204,6 +203,9 @@ impl WhisperManager {
         if cfg.language.is_empty() {
             cfg.language = "fa".to_string();
         }
+        if cfg.whisper_dir.trim().is_empty() {
+            cfg.whisper_dir = WHISPER_DIR.to_string();
+        }
         let status = compute_idle_status(&cfg);
         let state = Arc::new(Mutex::new(SharedWhisperState {
             config: cfg,
@@ -249,6 +251,9 @@ impl WhisperManager {
         if g.config.language.is_empty() {
             g.config.language = "fa".to_string();
         }
+        if g.config.whisper_dir.trim().is_empty() {
+            g.config.whisper_dir = WHISPER_DIR.to_string();
+        }
         if !g.transcribing && !g.downloading {
             g.whisper_status = compute_idle_status(&g.config);
         }
@@ -278,6 +283,7 @@ impl WhisperManager {
 
     pub fn snapshot(&self, recording: bool, recording_elapsed_secs: f32) -> HotRecordState {
         let g = self.state.lock().unwrap();
+        let base = g.config.whisper_dir.as_str();
         let models = MODEL_CATALOG
             .iter()
             .map(|m| WhisperModelInfo {
@@ -285,7 +291,7 @@ impl WhisperManager {
                 label: m.label.to_string(),
                 filename: m.filename.to_string(),
                 size_mb: m.size_mb,
-                installed: model_file_path(m.filename).is_file(),
+                installed: model_file_path(base, m.filename).is_file(),
             })
             .collect();
 
@@ -295,8 +301,8 @@ impl WhisperManager {
             transcribing: g.transcribing,
             whisper_status: g.whisper_status.clone(),
             active_backend: g.active_backend.clone(),
-            cuda_runtime_installed: cuda_server_exe().is_file(),
-            cpu_runtime_installed: cpu_server_exe().is_file(),
+            cuda_runtime_installed: cuda_server_exe(base).is_file(),
+            cpu_runtime_installed: cpu_server_exe(base).is_file(),
             downloading: g.downloading,
             download_label: g.download_label.clone(),
             download_progress: g.download_progress,
@@ -308,6 +314,11 @@ impl WhisperManager {
             models,
             latest_transcript: g.latest_transcript.clone(),
             recent_transcripts: g.recent_transcripts.clone(),
+            full_recording: false,
+            full_recording_elapsed_secs: 0.0,
+            auto_full_record: false,
+            full_recording_status: String::new(),
+            full_recording_last_path: None,
         }
     }
 }
@@ -325,16 +336,37 @@ impl Drop for WhisperManager {
     }
 }
 
-fn model_file_path(filename: &str) -> PathBuf {
-    PathBuf::from(MODELS_DIR).join(filename)
+fn whisper_base_dir(base: &str) -> PathBuf {
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        PathBuf::from(WHISPER_DIR)
+    } else {
+        PathBuf::from(trimmed)
+    }
 }
 
-fn cuda_server_exe() -> PathBuf {
-    PathBuf::from(CUDA_DIR).join("whisper-server.exe")
+fn models_dir(base: &str) -> PathBuf {
+    whisper_base_dir(base).join("models")
 }
 
-fn cpu_server_exe() -> PathBuf {
-    PathBuf::from(CPU_DIR).join("whisper-server.exe")
+fn cuda_dir(base: &str) -> PathBuf {
+    whisper_base_dir(base).join("cuda")
+}
+
+fn cpu_dir(base: &str) -> PathBuf {
+    whisper_base_dir(base).join("cpu")
+}
+
+fn model_file_path(base: &str, filename: &str) -> PathBuf {
+    models_dir(base).join(filename)
+}
+
+fn cuda_server_exe(base: &str) -> PathBuf {
+    cuda_dir(base).join("whisper-server.exe")
+}
+
+fn cpu_server_exe(base: &str) -> PathBuf {
+    cpu_dir(base).join("whisper-server.exe")
 }
 
 fn resolve_model_path(cfg: &WhisperConfig) -> Option<PathBuf> {
@@ -345,7 +377,7 @@ fn resolve_model_path(cfg: &WhisperConfig) -> Option<PathBuf> {
         }
     }
     let spec = find_model_spec(&cfg.model_id).or_else(|| find_model_spec(DEFAULT_WHISPER_MODEL_ID))?;
-    let p = model_file_path(spec.filename);
+    let p = model_file_path(&cfg.whisper_dir, spec.filename);
     if p.is_file() {
         Some(p)
     } else {
@@ -354,7 +386,8 @@ fn resolve_model_path(cfg: &WhisperConfig) -> Option<PathBuf> {
 }
 
 fn compute_idle_status(cfg: &WhisperConfig) -> String {
-    let has_rt = cuda_server_exe().is_file() || cpu_server_exe().is_file();
+    let has_rt = cuda_server_exe(&cfg.whisper_dir).is_file()
+        || cpu_server_exe(&cfg.whisper_dir).is_file();
     let has_model = resolve_model_path(cfg).is_some();
     match (has_rt, has_model) {
         (false, false) => "Download runtime & model".to_string(),
@@ -399,11 +432,12 @@ fn run_download_worker(state: Arc<Mutex<SharedWhisperState>>, rx: mpsc::Receiver
                 let Some(spec) = find_model_spec(&model_id) else {
                     continue;
                 };
-                if let Err(e) = std::fs::create_dir_all(MODELS_DIR) {
+                let base = state.lock().unwrap().config.whisper_dir.clone();
+                if let Err(e) = std::fs::create_dir_all(models_dir(&base)) {
                     set_download_error(&state, format!("Create dir failed: {e}"));
                     continue;
                 }
-                let dest = model_file_path(spec.filename);
+                let dest = model_file_path(&base, spec.filename);
                 let mirror = format!("{MIRROR_BASE}/{}", spec.filename);
                 let fallback = format!("{HF_BASE}/{}", spec.filename);
                 let label = format!("Downloading {}", spec.label);
@@ -425,8 +459,9 @@ fn run_download_worker(state: Arc<Mutex<SharedWhisperState>>, rx: mpsc::Receiver
                 }
             }
             DownloadCmd::Runtime { cuda } => {
-                let target_dir = if cuda { CUDA_DIR } else { CPU_DIR };
-                let zip_path = PathBuf::from(WHISPER_DIR).join(if cuda {
+                let base = state.lock().unwrap().config.whisper_dir.clone();
+                let target_dir = if cuda { cuda_dir(&base) } else { cpu_dir(&base) };
+                let zip_path = whisper_base_dir(&base).join(if cuda {
                     "runtime-cuda.zip"
                 } else {
                     "runtime-cpu.zip"
@@ -442,7 +477,7 @@ fn run_download_worker(state: Arc<Mutex<SharedWhisperState>>, rx: mpsc::Receiver
                 } else {
                     "Downloading CPU runtime"
                 };
-                if let Err(e) = std::fs::create_dir_all(target_dir) {
+                if let Err(e) = std::fs::create_dir_all(&target_dir) {
                     set_download_error(&state, format!("Create dir failed: {e}"));
                     continue;
                 }
@@ -454,10 +489,10 @@ fn run_download_worker(state: Arc<Mutex<SharedWhisperState>>, rx: mpsc::Receiver
                             g.download_label = format!("Extracting {}...", if cuda { "CUDA" } else { "CPU" });
                             g.download_progress = 0.98;
                         }
-                        match extract_runtime_zip(&zip_path, Path::new(target_dir)) {
+                        match extract_runtime_zip(&zip_path, &target_dir) {
                             Ok(count) => {
                                 let _ = std::fs::remove_file(&zip_path);
-                                info!("Extracted {count} runtime files into {target_dir}");
+                                info!("Extracted {count} runtime files into {}", target_dir.display());
                                 let mut g = state.lock().unwrap();
                                 g.downloading = false;
                                 g.download_progress = 1.0;
@@ -691,8 +726,8 @@ fn transcribe_with_fallback(
         return Err(anyhow::anyhow!("Recorded audio is empty"));
     }
 
-    let cuda_exe = cuda_server_exe();
-    let cpu_exe = cpu_server_exe();
+    let cuda_exe = cuda_server_exe(&cfg.whisper_dir);
+    let cpu_exe = cpu_server_exe(&cfg.whisper_dir);
     let try_cuda = cfg.use_cuda && cuda_exe.is_file();
 
     if try_cuda {

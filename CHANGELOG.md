@@ -2,6 +2,26 @@
 
 All notable changes to `studio-rs` are documented in this file.
 
+## [0.5.0] - 2026-12-30
+
+### Added
+- **Per-Section Audio Routing:** Independent device selectors for every audio stage across both `studio-node` and `operator-desk`:
+  - **System 1 input (Capture)** + **User 1 headphones (Direct)** (`Send to User 1`, `Mute`, output device, independent `Gain`).
+  - **Studio monitor (System 2)** (`Monitor on System 2`, `Mute`, output device, independent `Gain`) receiving System 1 capture **only** (never Talkback), with automatic duplicate-output deduplication and amber warning when targeting the same physical output as User 1.
+  - **Talkback playback output** selector (`Same as User 1 headphones` default or dedicated output device).
+  - **Hot Record audio input** selector (`Same as System 1 input` default or dedicated capture-only input stream).
+- **Dual Recording Modes (Simultaneous & Independent):**
+  - **Full background recording (`● Full`):** Captures the full composited scene (video + overlays + System 1 audio + live Talkback mic, mixed with gentle ducking & soft clipping) at 30 fps H.264/AAC into `./recordings/full_YYYYMMDD_HHMMSS.mp4`, with optional **Auto-start on launch** and separate amber top-bar pill.
+  - **Hot recording (`● Hot` / `F10`):** Continues to record raw System 1 video + capture-only audio (zero overlays, zero Talkback) for offline Whisper Large transcription. Both modes can run at the same time.
+- **Display 2 Cursor Shield (`Hide S2 cursor on Display 2`):** Replaces focus-limited `ClipCursor` with a system-wide Win32 `WH_MOUSE_LL` low-level mouse hook (plus 16 ms UIPI fallback and instant boundary warp) that keeps System 2's mouse cursor off the Display 2 monitor sent to System 1 even when switching apps. Persisted in `config.json`.
+- **Settings & Custom Storage Paths:** Modal **Settings** window in both apps to configure `recordings_dir`, `screenshots_dir`, and `whisper_dir` (persisted in `config.json`, with `Browse…`, `Open`, `Save paths`, and `Reset defaults` on `studio-node`, plus remote edit from `operator-desk`).
+- **In-App Self-Updater:** Automatic silent update check on launch + manual check inside **Settings** against GitHub Releases, showing the release changelog, streaming download progress for `studio-rs-windows-x64.zip`, safe `.exe` swap via `.old` backup with rollback, and 1-click **Restart now** (cleaning up `.old` backups on next launch).
+- **Clean Capture-Card Screenshots (`Shot`):** Captures raw pre-overlay capture-card frames (NV12 BT.709 or RGBA8), copies directly to the Windows clipboard (and broadcasts to connected `operator-desk` clients), saves `shot_YYYYMMDD_HHMMSS.png` into the configured screenshots folder, and maintains an in-app **Screenshots** history card (latest thumbnail, `Copy`, `+ Overlay`, `Folder`, `Clear list`).
+- **Automated Release Changelogs:** `.github/workflows/build.yml` extracts the matching version section from `CHANGELOG.md` into GitHub Release notes automatically.
+
+### Fixed
+- **Washed-out Studio Preview Color:** Bound an sRGB-format view (`LocalMonitorTarget::egui_view`) when registering the local monitor texture in `egui-wgpu` so `egui.wgsl` no longer double-gamma-encodes already-sRGB pixels, and added the missing `255.0 / 224.0` BT.709 limited-range chroma scale factor in `video_nv12.wgsl`.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added

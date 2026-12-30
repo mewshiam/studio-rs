@@ -1,16 +1,21 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use capture_win::hotkey::{GlobalHotkeyManager, HotkeyAction};
+use capture_win::updater::{
+    cleanup_old_update_backups, relaunch_current_exe, AppUpdater, UpdateStatus, CURRENT_VERSION,
+};
 use capture_win::window_capture::{capture_window_rgba, downscale_rgba, enumerate_windows};
 use eframe::egui;
 use image::ImageEncoder;
 use net_transport::client::{ConnectionStatus, OperatorClient};
 use protocol::{
-    ClientMessage, HotkeyBinding, NodeStateSnapshot, OverlayId, OverlayKind, OverlaySpec,
-    OverlayTransform, TextAlign, WindowInfo, WindowOrigin, DEFAULT_PORT,
+    AudioDeviceInfo, ClientMessage, HotkeyBinding, NodeStateSnapshot, OverlayId, OverlayKind,
+    OverlaySpec, OverlayTransform, ServerMessage, StoragePaths, TextAlign, WindowInfo,
+    WindowOrigin, DEFAULT_PORT,
 };
 use serde::{Deserialize, Serialize};
 use studio_ui::canvas::{draw_program_monitor, ActiveDrag, MonitorTelemetryBar, MonitorViewState};
@@ -18,13 +23,15 @@ use studio_ui::rtl;
 use studio_ui::theme::{
     apply_studio_theme, bar_divider, left_sidebar_frame, monitor_frame, paint_bottom_hairline,
     paint_left_hairline, paint_right_hairline, right_sidebar_frame, top_bar_frame, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    TEXT_PRIMARY, TEXT_SECONDARY, WARN_AMBER,
 };
 use studio_ui::widgets::{
-    bypass_button, capture_egui_hotkey, equal_action_row, hot_record_top_button,
-    hot_record_whisper_card, hotkey_row, layer_row, overlay_inspector, overlay_kind_tag,
-    primary_button, secondary_button, secondary_button_full, section_card, talkback_button,
-    tally_badge, vu_meter, HotRecordUiAction, HotkeyRowAction, LayerRowAction, TallyState,
+    bypass_button, capture_egui_hotkey, equal_action_row, full_record_top_button,
+    hot_record_top_button, hot_record_whisper_card, hotkey_row, layer_row, overlay_inspector,
+    overlay_kind_tag, primary_button, screenshot_top_button, screenshots_card, secondary_button,
+    secondary_button_full, section_card, settings_top_button, settings_window, talkback_button,
+    tally_badge, vu_meter, HotRecordUiAction, HotkeyRowAction, LayerRowAction, ScreenshotUiAction,
+    SettingsUiAction, TallyState, UpdaterStatusView, UpdaterView,
 };
 use uuid::Uuid;
 
@@ -113,6 +120,11 @@ struct OperatorApp {
 
     clipboard: Option<arboard::Clipboard>,
     status_msg: String,
+    updater: AppUpdater,
+    settings_open: bool,
+    settings_paths_draft: StoragePaths,
+    latest_screenshot_tex: Option<(egui::TextureHandle, u32, u32)>,
+    pending_overlay_screenshot: Option<Uuid>,
 }
 
 impl OperatorApp {
@@ -129,6 +141,8 @@ impl OperatorApp {
             Some(Arc::new(move || wake_ctx.request_repaint())),
         );
         let (shared_frame_tx, shared_frame_rx) = std::sync::mpsc::sync_channel(8);
+        let updater = AppUpdater::new();
+        updater.check_for_updates(true);
 
         Self {
             server_addr: cfg.server_addr.clone(),
@@ -157,6 +171,11 @@ impl OperatorApp {
             shared_frame_rx,
             clipboard: arboard::Clipboard::new().ok(),
             status_msg: "Enter System 2 IP:Port and Token to connect".into(),
+            updater,
+            settings_open: false,
+            settings_paths_draft: StoragePaths::default(),
+            latest_screenshot_tex: None,
+            pending_overlay_screenshot: None,
         }
     }
 
@@ -466,6 +485,51 @@ impl OperatorApp {
                 }
             }
         }
+
+        while let Some(ev) = client.try_recv_event() {
+            match ev {
+                ServerMessage::ScreenshotData {
+                    entry,
+                    png_bytes,
+                    copy_to_clipboard,
+                } => {
+                    if let Ok(img) = image::load_from_memory(&png_bytes) {
+                        let rgba = img.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        let raw = rgba.into_raw();
+                        let (tw, th, thumb) = downscale_rgba(&raw, w, h, 480, 270);
+                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                            [tw as usize, th as usize],
+                            &thumb,
+                        );
+                        let handle = ctx.load_texture(
+                            "op-latest-screenshot-thumb",
+                            color_img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.latest_screenshot_tex = Some((handle, tw, th));
+
+                        if copy_to_clipboard {
+                            if let Some(cb) = self.clipboard.as_mut() {
+                                let _ = cb.set_image(arboard::ImageData {
+                                    width: w as usize,
+                                    height: h as usize,
+                                    bytes: Cow::Borrowed(&raw),
+                                });
+                            }
+                            self.status_msg =
+                                format!("Copied screenshot {} to clipboard", entry.filename);
+                        }
+
+                        if self.pending_overlay_screenshot == Some(entry.id) {
+                            self.pending_overlay_screenshot = None;
+                            self.upload_and_add_image(entry.filename, w, h, png_bytes);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -499,6 +563,7 @@ impl eframe::App for OperatorApp {
                     {
                         self.send(ClientMessage::SetTalkbackConfig {
                             input: self.remote_state.talkback_input.clone(),
+                            output: self.remote_state.talkback_output.clone(),
                             enabled: !self.remote_state.talkback_enabled,
                             push_to_talk: false,
                             gain: self.remote_state.talkback_gain,
@@ -650,8 +715,20 @@ impl eframe::App for OperatorApp {
                         self.connect();
                     }
 
+                    let upd_status = self.updater.status();
+                    let has_update_badge = matches!(
+                        upd_status,
+                        UpdateStatus::UpdateAvailable(_) | UpdateStatus::ReadyToRestart { .. }
+                    );
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
+                        if settings_top_button(ui, has_update_badge).clicked() {
+                            self.settings_open = !self.settings_open;
+                            if self.settings_open {
+                                self.settings_paths_draft = self.remote_state.storage_paths.clone();
+                            }
+                        }
                         if connected {
                             let bypass = self.remote_state.clean_feed_bypass;
                             if bypass_button(ui, bypass, &cf_hk_label).clicked() {
@@ -666,6 +743,18 @@ impl eframe::App for OperatorApp {
                             .clicked()
                             {
                                 self.send(ClientMessage::ToggleHotRecord);
+                            }
+                            if full_record_top_button(
+                                ui,
+                                self.remote_state.hot_record.full_recording,
+                                self.remote_state.hot_record.full_recording_elapsed_secs,
+                            )
+                            .clicked()
+                            {
+                                self.send(ClientMessage::ToggleFullRecord);
+                            }
+                            if screenshot_top_button(ui).clicked() {
+                                self.send(ClientMessage::TakeScreenshot);
                             }
                         }
 
@@ -955,22 +1044,28 @@ impl eframe::App for OperatorApp {
                         1.0
                     };
                     let mut muted = self.remote_state.audio_muted;
+                    let mut mon_out = self.remote_state.monitor_output.clone();
+                    let mut mon_enabled = self.remote_state.monitor_enabled;
+                    let mut mon_gain = if connected {
+                        self.remote_state.monitor_gain
+                    } else {
+                        1.0
+                    };
+                    let mut mon_muted = self.remote_state.monitor_muted;
                     let mut audio_dirty = false;
                     let peak = self.remote_state.audio_peak_level.clamp(0.0, 1.0);
 
-                    let mut mute_header = muted;
-                    let mut mute_header_changed = false;
                     section_card(
                         ui,
                         "Audio mixer",
-                        |ui| {
-                            if ui.checkbox(&mut mute_header, "Mute").changed() {
-                                mute_header_changed = true;
-                            }
-                        },
+                        |_ui| {},
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            ui.label(egui::RichText::new("Input").color(TEXT_MUTED).size(11.5));
+                            ui.label(
+                                egui::RichText::new("System 1 input (Capture)")
+                                    .color(TEXT_MUTED)
+                                    .size(11.5),
+                            );
                             egui::ComboBox::from_id_salt("r_audio_in")
                                 .selected_text(a_in.as_deref().unwrap_or("None"))
                                 .truncate()
@@ -993,9 +1088,28 @@ impl eframe::App for OperatorApp {
                                         }
                                     }
                                 });
+                            ui.add_space(2.0);
+                            vu_meter(ui, peak);
 
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new("Output").color(TEXT_MUTED).size(11.5));
+                            ui.separator();
+                            ui.add_space(2.0);
+
+                            // User 1 Headphones (Direct passthrough + optional talkback mix)
+                            ui.label(
+                                egui::RichText::new("User 1 headphones (Direct)")
+                                    .color(TEXT_SECONDARY)
+                                    .size(11.5)
+                                    .strong(),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut passthrough, "Send to User 1").changed() {
+                                    audio_dirty = true;
+                                }
+                                if ui.checkbox(&mut muted, "Mute").changed() {
+                                    audio_dirty = true;
+                                }
+                            });
                             egui::ComboBox::from_id_salt("r_audio_out")
                                 .selected_text(a_out.as_deref().unwrap_or("System default"))
                                 .truncate()
@@ -1021,10 +1135,6 @@ impl eframe::App for OperatorApp {
                                         }
                                     }
                                 });
-
-                            if ui.checkbox(&mut passthrough, "Monitor passthrough").changed() {
-                                audio_dirty = true;
-                            }
                             if ui
                                 .add(
                                     egui::Slider::new(&mut gain, 0.0..=2.0)
@@ -1035,15 +1145,82 @@ impl eframe::App for OperatorApp {
                             {
                                 audio_dirty = true;
                             }
+
                             ui.add_space(4.0);
-                            vu_meter(ui, if muted { 0.0 } else { peak });
+                            ui.separator();
+                            ui.add_space(2.0);
+
+                            // Studio Monitor (System 2) — System 1 capture ONLY (never talkback)
+                            ui.label(
+                                egui::RichText::new("Studio monitor (System 2)")
+                                    .color(TEXT_SECONDARY)
+                                    .size(11.5)
+                                    .strong(),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .checkbox(&mut mon_enabled, "Monitor on System 2")
+                                    .changed()
+                                {
+                                    audio_dirty = true;
+                                }
+                                if ui.checkbox(&mut mon_muted, "Mute").changed() {
+                                    audio_dirty = true;
+                                }
+                            });
+                            egui::ComboBox::from_id_salt("r_mon_audio_out")
+                                .selected_text(mon_out.as_deref().unwrap_or("System default"))
+                                .truncate()
+                                .width((ui.available_width() - 2.0).max(120.0))
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(mon_out.is_none(), "System default")
+                                        .clicked()
+                                    {
+                                        mon_out = None;
+                                        audio_dirty = true;
+                                    }
+                                    for d in &self.remote_state.audio_outputs {
+                                        if ui
+                                            .selectable_label(
+                                                mon_out.as_deref() == Some(&d.name),
+                                                &d.name,
+                                            )
+                                            .clicked()
+                                        {
+                                            mon_out = Some(d.name.clone());
+                                            audio_dirty = true;
+                                        }
+                                    }
+                                });
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut mon_gain, 0.0..=2.0)
+                                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                        .text("Gain"),
+                                )
+                                .changed()
+                            {
+                                audio_dirty = true;
+                            }
+                            if passthrough
+                                && mon_enabled
+                                && outputs_resolve_same(
+                                    a_out.as_deref(),
+                                    mon_out.as_deref(),
+                                    &self.remote_state.audio_outputs,
+                                )
+                            {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Same output as User 1 — duplicate stream skipped to prevent echo",
+                                    )
+                                    .color(WARN_AMBER)
+                                    .size(10.5),
+                                );
+                            }
                         },
                     );
-
-                    if mute_header_changed {
-                        muted = mute_header;
-                        audio_dirty = true;
-                    }
 
                     if audio_dirty {
                         self.send(ClientMessage::SetAudioConfig {
@@ -1052,12 +1229,17 @@ impl eframe::App for OperatorApp {
                             passthrough,
                             gain,
                             muted,
+                            monitor_output: mon_out,
+                            monitor_enabled: mon_enabled,
+                            monitor_gain: mon_gain,
+                            monitor_muted: mon_muted,
                         });
                     }
 
                     ui.add_space(10.0);
 
                     let mut tb_in = self.remote_state.talkback_input.clone();
+                    let mut tb_out = self.remote_state.talkback_output.clone();
                     let mut tb_enabled = self.remote_state.talkback_enabled;
                     let mut tb_ptt = self.remote_state.talkback_push_to_talk;
                     let tb_live = self.remote_state.talkback_live;
@@ -1091,7 +1273,7 @@ impl eframe::App for OperatorApp {
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             ui.label(
-                                egui::RichText::new("Microphone")
+                                egui::RichText::new("Microphone (Input)")
                                     .color(TEXT_MUTED)
                                     .size(11.5),
                             );
@@ -1114,6 +1296,42 @@ impl eframe::App for OperatorApp {
                                             .clicked()
                                         {
                                             tb_in = Some(d.name.clone());
+                                            tb_dirty = true;
+                                        }
+                                    }
+                                });
+
+                            ui.label(
+                                egui::RichText::new("Playback (Output)")
+                                    .color(TEXT_MUTED)
+                                    .size(11.5),
+                            );
+                            egui::ComboBox::from_id_salt("r_tb_out")
+                                .selected_text(
+                                    tb_out.as_deref().unwrap_or("Same as User 1 headphones"),
+                                )
+                                .truncate()
+                                .width((ui.available_width() - 2.0).max(120.0))
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            tb_out.is_none(),
+                                            "Same as User 1 headphones",
+                                        )
+                                        .clicked()
+                                    {
+                                        tb_out = None;
+                                        tb_dirty = true;
+                                    }
+                                    for d in &self.remote_state.audio_outputs {
+                                        if ui
+                                            .selectable_label(
+                                                tb_out.as_deref() == Some(&d.name),
+                                                &d.name,
+                                            )
+                                            .clicked()
+                                        {
+                                            tb_out = Some(d.name.clone());
                                             tb_dirty = true;
                                         }
                                     }
@@ -1178,6 +1396,7 @@ impl eframe::App for OperatorApp {
                         }
                         self.send(ClientMessage::SetTalkbackConfig {
                             input: tb_in,
+                            output: tb_out,
                             enabled: tb_enabled,
                             push_to_talk: tb_ptt,
                             gain: tb_gain,
@@ -1239,10 +1458,20 @@ impl eframe::App for OperatorApp {
                                 proj_dirty = true;
                             }
                             if ui
-                                .checkbox(&mut clip, "Confine cursor to primary")
+                                .checkbox(&mut clip, "Hide S2 cursor on Display 2")
+                                .on_hover_text(
+                                    "Keeps System 2's mouse cursor off the monitor sent to System 1 (works globally)",
+                                )
                                 .changed()
                             {
                                 proj_dirty = true;
+                            }
+                            if clip && self.remote_state.monitors.len() < 2 {
+                                ui.label(
+                                    egui::RichText::new("Connect a 2nd monitor on System 2 to shield cursor")
+                                        .color(TEXT_MUTED)
+                                        .size(10.5),
+                                );
                             }
                             ui.add_space(6.0);
                             let full_w = ui.available_width();
@@ -1273,6 +1502,8 @@ impl eframe::App for OperatorApp {
                     let hr_action = hot_record_whisper_card(
                         ui,
                         &self.remote_state.hot_record,
+                        &self.remote_state.audio_inputs,
+                        self.remote_state.record_audio_input.as_deref(),
                         &hr_hk_label,
                         false,
                     );
@@ -1280,6 +1511,15 @@ impl eframe::App for OperatorApp {
                         HotRecordUiAction::None | HotRecordUiAction::BrowseLocalModel => {}
                         HotRecordUiAction::ToggleRecord => {
                             self.send(ClientMessage::ToggleHotRecord);
+                        }
+                        HotRecordUiAction::ToggleFullRecord => {
+                            self.send(ClientMessage::ToggleFullRecord);
+                        }
+                        HotRecordUiAction::SetAutoFullRecord(auto) => {
+                            self.send(ClientMessage::SetAutoFullRecord(auto));
+                        }
+                        HotRecordUiAction::SetRecordAudioInput(rec_in) => {
+                            self.send(ClientMessage::SetRecordAudioInput(rec_in));
                         }
                         HotRecordUiAction::UpdateConfig {
                             model_id,
@@ -1311,6 +1551,41 @@ impl eframe::App for OperatorApp {
                         }
                         HotRecordUiAction::ClearHistory => {
                             self.send(ClientMessage::ClearTranscriptHistory);
+                        }
+                    }
+
+                    ui.add_space(10.0);
+
+                    let shot_thumb = self
+                        .latest_screenshot_tex
+                        .as_ref()
+                        .map(|(t, w, h)| (t.id(), *w, *h));
+                    match screenshots_card(
+                        ui,
+                        &self.remote_state.screenshots,
+                        shot_thumb,
+                        false,
+                    ) {
+                        ScreenshotUiAction::None | ScreenshotUiAction::OpenFolder => {}
+                        ScreenshotUiAction::TakeScreenshot => {
+                            self.send(ClientMessage::TakeScreenshot);
+                        }
+                        ScreenshotUiAction::CopyScreenshot(id) => {
+                            self.send(ClientMessage::RequestScreenshotData {
+                                id,
+                                copy_to_clipboard: true,
+                            });
+                        }
+                        ScreenshotUiAction::AddAsOverlay(id) => {
+                            self.pending_overlay_screenshot = Some(id);
+                            self.send(ClientMessage::RequestScreenshotData {
+                                id,
+                                copy_to_clipboard: false,
+                            });
+                        }
+                        ScreenshotUiAction::ClearHistory => {
+                            self.send(ClientMessage::ClearScreenshotHistory);
+                            self.latest_screenshot_tex = None;
                         }
                     }
                     }); // end add_enabled_ui(connected)
@@ -1473,6 +1748,80 @@ impl eframe::App for OperatorApp {
                     }
                 }
             });
+
+        if self.settings_open {
+            let upd_status = self.updater.status();
+            let status_view = match &upd_status {
+                UpdateStatus::Idle => UpdaterStatusView::Idle,
+                UpdateStatus::Checking => UpdaterStatusView::Checking,
+                UpdateStatus::UpToDate { checked_version } => UpdaterStatusView::UpToDate {
+                    checked_version: checked_version.as_str(),
+                },
+                UpdateStatus::UpdateAvailable(info) => UpdaterStatusView::UpdateAvailable {
+                    version: info.version.as_str(),
+                    release_notes: info.release_notes.as_str(),
+                    asset_size_bytes: info.asset_size_bytes,
+                },
+                UpdateStatus::Downloading { version, progress } => UpdaterStatusView::Downloading {
+                    version: version.as_str(),
+                    progress: *progress,
+                },
+                UpdateStatus::Installing { version } => UpdaterStatusView::Installing {
+                    version: version.as_str(),
+                },
+                UpdateStatus::ReadyToRestart { version } => UpdaterStatusView::ReadyToRestart {
+                    version: version.as_str(),
+                },
+                UpdateStatus::Error(msg) => UpdaterStatusView::Error(msg.as_str()),
+            };
+            let act = settings_window(
+                ctx,
+                &mut self.settings_open,
+                &mut self.settings_paths_draft,
+                connected,
+                false,
+                UpdaterView {
+                    current_version: CURRENT_VERSION,
+                    status: status_view,
+                },
+            );
+            match act {
+                SettingsUiAction::None
+                | SettingsUiAction::BrowsePath(_)
+                | SettingsUiAction::OpenFolder(_) => {}
+                SettingsUiAction::SavePaths => {
+                    let normalized = self.settings_paths_draft.clone().normalized();
+                    self.settings_paths_draft = normalized.clone();
+                    self.send(ClientMessage::SetStoragePaths(normalized));
+                    self.status_msg = "Sent storage paths to Studio Node".into();
+                }
+                SettingsUiAction::ResetPaths => {
+                    let defaults = StoragePaths::default();
+                    self.settings_paths_draft = defaults.clone();
+                    self.send(ClientMessage::SetStoragePaths(defaults));
+                    self.status_msg = "Reset storage paths to defaults".into();
+                }
+                SettingsUiAction::CheckUpdates => {
+                    self.updater.check_for_updates(false);
+                }
+                SettingsUiAction::InstallUpdate => {
+                    if let UpdateStatus::UpdateAvailable(info) = upd_status {
+                        self.updater.download_and_install(info);
+                    }
+                }
+                SettingsUiAction::RestartApp => {
+                    self.disconnect();
+                    match relaunch_current_exe() {
+                        Ok(()) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Restart failed: {e}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1484,7 +1833,17 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn outputs_resolve_same(a: Option<&str>, b: Option<&str>, outputs: &[AudioDeviceInfo]) -> bool {
+    let default_name = outputs.iter().find(|d| d.is_default).map(|d| d.name.as_str());
+    match (a.or(default_name), b.or(default_name)) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    cleanup_old_update_backups();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

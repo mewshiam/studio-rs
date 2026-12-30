@@ -2,7 +2,11 @@ use egui::{
     pos2, vec2, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect,
     Response, RichText, Sense, Stroke, StrokeKind, Ui,
 };
-use protocol::{HotRecordState, HotkeyBinding, OverlayId, OverlayKind, OverlaySpec, TextAlign};
+use protocol::{
+    AudioDeviceInfo, HotRecordState, HotkeyBinding, OverlayId, OverlayKind, OverlaySpec,
+    ScreenshotEntry, StoragePaths, TextAlign,
+};
+use uuid::Uuid;
 
 use crate::rtl;
 use crate::theme::{
@@ -1152,7 +1156,7 @@ pub fn hot_record_top_button(
     };
     let r = CornerRadius::same(RADIUS_CONTROL);
     if recording {
-        let label = format!("● REC {}", format_mm_ss(elapsed_secs));
+        let label = format!("● HOT {}", format_mm_ss(elapsed_secs));
         let tip = format!("Stop Hot Recording raw System 1 feed (hotkey: {hk})");
         ui.scope(|ui| {
             let w = &mut ui.visuals_mut().widgets;
@@ -1187,7 +1191,58 @@ pub fn hot_record_top_button(
     } else {
         let tip = format!("Record raw System 1 video + audio & transcribe (hotkey: {hk})");
         ui.add(
-            Button::new(RichText::new("● Rec").color(ALERT_RED).size(12.0).strong())
+            Button::new(RichText::new("● Hot").color(ALERT_RED).size(12.0).strong())
+                .fill(BG_RAISED)
+                .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+                .corner_radius(r)
+                .min_size(vec2(0.0, 26.0)),
+        )
+        .on_hover_text(tip)
+    }
+}
+
+/// Compact top-bar Full Background Recording toggle pill (amber theme, visually distinct from Hot Record).
+pub fn full_record_top_button(ui: &mut Ui, recording: bool, elapsed_secs: f32) -> Response {
+    let r = CornerRadius::same(RADIUS_CONTROL);
+    if recording {
+        let label = format!("● FULL {}", format_mm_ss(elapsed_secs));
+        let tip = "Stop full background recording (composited video + overlays + all audio)";
+        ui.scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            w.inactive.bg_fill = WARN_AMBER;
+            w.inactive.weak_bg_fill = WARN_AMBER;
+            w.inactive.bg_stroke = Stroke::new(1.0_f32, WARN_AMBER);
+            w.inactive.fg_stroke = Stroke::new(1.0_f32, PRIMARY_INK);
+            w.inactive.corner_radius = r;
+            let hover = Color32::from_rgb(0xF0, 0xB8, 0x4E);
+            let active = Color32::from_rgb(0xCC, 0x94, 0x2F);
+            w.hovered.bg_fill = hover;
+            w.hovered.weak_bg_fill = hover;
+            w.hovered.bg_stroke = Stroke::new(1.0_f32, hover);
+            w.hovered.fg_stroke = Stroke::new(1.0_f32, PRIMARY_INK);
+            w.hovered.corner_radius = r;
+            w.active.bg_fill = active;
+            w.active.weak_bg_fill = active;
+            w.active.bg_stroke = Stroke::new(1.0_f32, active);
+            w.active.fg_stroke = Stroke::new(1.0_f32, PRIMARY_INK);
+            w.active.corner_radius = r;
+            ui.add(
+                Button::new(
+                    RichText::new(label)
+                        .font(FontId::monospace(11.5))
+                        .color(PRIMARY_INK)
+                        .strong(),
+                )
+                .corner_radius(r)
+                .min_size(vec2(0.0, 26.0)),
+            )
+            .on_hover_text(tip)
+        })
+        .inner
+    } else {
+        let tip = "Start full background recording (composited video + overlays + System 1 & live talkback audio)";
+        ui.add(
+            Button::new(RichText::new("● Full").color(WARN_AMBER).size(12.0).strong())
                 .fill(BG_RAISED)
                 .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
                 .corner_radius(r)
@@ -1201,6 +1256,8 @@ pub fn hot_record_top_button(
 pub enum HotRecordUiAction {
     None,
     ToggleRecord,
+    ToggleFullRecord,
+    SetAutoFullRecord(bool),
     UpdateConfig {
         model_id: String,
         custom_model_path: Option<String>,
@@ -1208,6 +1265,7 @@ pub enum HotRecordUiAction {
         use_cuda: bool,
         auto_transcribe: bool,
     },
+    SetRecordAudioInput(Option<String>),
     DownloadModel(String),
     DownloadRuntime {
         cuda: bool,
@@ -1218,10 +1276,12 @@ pub enum HotRecordUiAction {
     ClearHistory,
 }
 
-/// Shared Hot Recording & Offline Whisper Large card for both `studio-node` and `operator-desk`.
+/// Shared Recording (Full Background + Hot Raw) & Offline Whisper Large card for both `studio-node` and `operator-desk`.
 pub fn hot_record_whisper_card(
     ui: &mut Ui,
     state: &HotRecordState,
+    audio_inputs: &[AudioDeviceInfo],
+    record_audio_input: Option<&str>,
     hotkey_label: &str,
     allow_local_browse: bool,
 ) -> HotRecordUiAction {
@@ -1232,12 +1292,25 @@ pub fn hot_record_whisper_card(
         hotkey_label
     };
 
-    let (badge_state, badge_label) = if state.recording {
-        (TallyState::Alert, format!("REC {}", format_mm_ss(state.recording_elapsed_secs)))
+    let (badge_state, badge_label) = if state.recording && state.full_recording {
+        (TallyState::Alert, "HOT + FULL".to_string())
+    } else if state.recording {
+        (
+            TallyState::Alert,
+            format!("HOT {}", format_mm_ss(state.recording_elapsed_secs)),
+        )
+    } else if state.full_recording {
+        (
+            TallyState::Standby,
+            format!("FULL {}", format_mm_ss(state.full_recording_elapsed_secs)),
+        )
     } else if state.transcribing {
         (TallyState::Standby, "Whisper…".to_string())
     } else if state.downloading {
-        (TallyState::Standby, format!("{:.0}%", state.download_progress * 100.0))
+        (
+            TallyState::Standby,
+            format!("{:.0}%", state.download_progress * 100.0),
+        )
     } else if state.cuda_runtime_installed || state.cpu_runtime_installed {
         (
             TallyState::Live,
@@ -1253,7 +1326,7 @@ pub fn hot_record_whisper_card(
 
     section_card(
         ui,
-        "Hot record & Whisper",
+        "Recording & Whisper",
         |ui| {
             tally_badge(ui, badge_state, &badge_label);
         },
@@ -1261,7 +1334,102 @@ pub fn hot_record_whisper_card(
             ui.spacing_mut().item_spacing.y = 5.0;
             let full_w = ui.available_width();
 
-            // Primary Start / Stop Recording button
+            // 1. Full Background Recording (Composited video + overlays + System 1 & live talkback audio)
+            ui.label(
+                RichText::new("Full background record (Video + Overlays + Audio)")
+                    .color(TEXT_MUTED)
+                    .size(11.0),
+            );
+            let full_rec_resp = if state.full_recording {
+                ui.scope(|ui| {
+                    let r = CornerRadius::same(RADIUS_CONTROL);
+                    let w = &mut ui.visuals_mut().widgets;
+                    w.inactive.bg_fill = WARN_AMBER;
+                    w.inactive.weak_bg_fill = WARN_AMBER;
+                    w.inactive.bg_stroke = Stroke::new(1.0_f32, WARN_AMBER);
+                    w.inactive.fg_stroke = Stroke::new(1.0_f32, PRIMARY_INK);
+                    w.inactive.corner_radius = r;
+                    let hover = Color32::from_rgb(0xF0, 0xB8, 0x4E);
+                    let active = Color32::from_rgb(0xCC, 0x94, 0x2F);
+                    w.hovered.bg_fill = hover;
+                    w.hovered.weak_bg_fill = hover;
+                    w.hovered.bg_stroke = Stroke::new(1.0_f32, hover);
+                    w.hovered.fg_stroke = Stroke::new(1.0_f32, PRIMARY_INK);
+                    w.hovered.corner_radius = r;
+                    w.active.bg_fill = active;
+                    w.active.weak_bg_fill = active;
+                    w.active.bg_stroke = Stroke::new(1.0_f32, active);
+                    w.active.fg_stroke = Stroke::new(1.0_f32, PRIMARY_INK);
+                    w.active.corner_radius = r;
+                    ui.add_sized(
+                        vec2(full_w, 30.0),
+                        Button::new(
+                            RichText::new(format!(
+                                "■ Stop full record ({})",
+                                format_mm_ss(state.full_recording_elapsed_secs)
+                            ))
+                            .color(PRIMARY_INK)
+                            .size(12.0)
+                            .strong(),
+                        )
+                        .corner_radius(r),
+                    )
+                })
+                .inner
+                .on_hover_text("Stop full background recording and finalize MP4")
+            } else {
+                ui.add_sized(
+                    vec2(full_w, 30.0),
+                    Button::new(
+                        RichText::new("● Start full background record")
+                            .color(WARN_AMBER)
+                            .size(12.0)
+                            .strong(),
+                    )
+                    .fill(BG_RAISED)
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+                    .corner_radius(CornerRadius::same(RADIUS_CONTROL)),
+                )
+                .on_hover_text(
+                    "Record full composited scene (overlays + System 1 audio + live talkback) to recordings/full_*.mp4",
+                )
+            };
+            if full_rec_resp.clicked() {
+                action = HotRecordUiAction::ToggleFullRecord;
+            }
+            let mut auto_full = state.auto_full_record;
+            if ui
+                .checkbox(&mut auto_full, "Auto-start on launch")
+                .changed()
+            {
+                action = HotRecordUiAction::SetAutoFullRecord(auto_full);
+            }
+            if !state.full_recording_status.is_empty() {
+                ui.label(
+                    RichText::new(&state.full_recording_status)
+                        .color(
+                            if state.full_recording_status.contains("failed")
+                                || state.full_recording_status.contains("unavailable")
+                            {
+                                ALERT_RED
+                            } else {
+                                TEXT_MUTED
+                            },
+                        )
+                        .size(10.5),
+                );
+            }
+
+            ui.add_space(2.0);
+            ui.separator();
+            ui.add_space(2.0);
+
+            // 2. Hot Record (Raw System 1 + Whisper Large)
+            ui.label(
+                RichText::new("Hot record (Raw System 1 + Whisper)")
+                    .color(TEXT_MUTED)
+                    .size(11.0),
+            );
             let rec_resp = if state.recording {
                 ui.scope(|ui| {
                     let r = CornerRadius::same(RADIUS_CONTROL);
@@ -1317,6 +1485,34 @@ pub fn hot_record_whisper_card(
             if rec_resp.clicked() {
                 action = HotRecordUiAction::ToggleRecord;
             }
+
+            // Record audio input selector (defaults to System 1 capture input)
+            ui.label(
+                RichText::new("Record audio (Input)")
+                    .color(TEXT_MUTED)
+                    .size(11.0),
+            );
+            let rec_in_label = record_audio_input.unwrap_or("Same as System 1 input");
+            egui::ComboBox::from_id_salt("hr_record_audio_in")
+                .selected_text(rec_in_label)
+                .truncate()
+                .width((full_w - 2.0).max(120.0))
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(record_audio_input.is_none(), "Same as System 1 input")
+                        .clicked()
+                    {
+                        action = HotRecordUiAction::SetRecordAudioInput(None);
+                    }
+                    for d in audio_inputs {
+                        if ui
+                            .selectable_label(record_audio_input == Some(&d.name), &d.name)
+                            .clicked()
+                        {
+                            action = HotRecordUiAction::SetRecordAudioInput(Some(d.name.clone()));
+                        }
+                    }
+                });
 
             // Runtime download pills (CUDA + CPU)
             ui.horizontal(|ui| {
@@ -1672,5 +1868,552 @@ pub fn hot_record_whisper_card(
         },
     );
 
+    action
+}
+
+/// Compact top-bar clean screenshot button (captures raw capture-card frame without overlays).
+pub fn screenshot_top_button(ui: &mut Ui) -> Response {
+    let r = CornerRadius::same(RADIUS_CONTROL);
+    ui.add(
+        Button::new(
+            RichText::new("Shot")
+                .color(TEXT_PRIMARY)
+                .size(12.0)
+                .strong(),
+        )
+        .fill(BG_RAISED)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+        .corner_radius(r)
+        .min_size(vec2(0.0, 26.0)),
+    )
+    .on_hover_text("Save clean capture-card screenshot (no overlays) to folder & clipboard")
+}
+
+/// Compact top-bar Settings button with a subtle dot when an update is available or ready.
+pub fn settings_top_button(ui: &mut Ui, has_update_badge: bool) -> Response {
+    let r = CornerRadius::same(RADIUS_CONTROL);
+    let label = if has_update_badge {
+        "Settings •"
+    } else {
+        "Settings"
+    };
+    let text_color = if has_update_badge {
+        WARN_AMBER
+    } else {
+        TEXT_SECONDARY
+    };
+    let stroke_color = if has_update_badge {
+        WARN_AMBER
+    } else {
+        HAIRLINE_STRONG
+    };
+    ui.add(
+        Button::new(RichText::new(label).color(text_color).size(12.0))
+            .fill(BG_RAISED)
+            .stroke(Stroke::new(1.0_f32, stroke_color))
+            .corner_radius(r)
+            .min_size(vec2(0.0, 26.0)),
+    )
+    .on_hover_text(if has_update_badge {
+        "Open Settings (storage paths & app update available)"
+    } else {
+        "Open Settings (storage paths & app updates)"
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenshotUiAction {
+    None,
+    TakeScreenshot,
+    CopyScreenshot(Uuid),
+    AddAsOverlay(Uuid),
+    OpenFolder,
+    ClearHistory,
+}
+
+/// Shared clean capture-card Screenshots card with latest thumbnail preview and history list.
+pub fn screenshots_card(
+    ui: &mut Ui,
+    screenshots: &[ScreenshotEntry],
+    latest_thumb: Option<(egui::TextureId, u32, u32)>,
+    allow_open_folder: bool,
+) -> ScreenshotUiAction {
+    let mut action = ScreenshotUiAction::None;
+    let count = screenshots.len();
+
+    section_card(
+        ui,
+        "Screenshots",
+        |ui| {
+            let label = if count == 0 {
+                "0".to_string()
+            } else {
+                format!("{count}")
+            };
+            ui.label(
+                RichText::new(label)
+                    .font(FontId::monospace(10.5))
+                    .color(TEXT_MUTED),
+            );
+        },
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let full_w = ui.available_width();
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let shot_w = if allow_open_folder {
+                    ((full_w - 5.0) * 0.68).max(90.0)
+                } else {
+                    full_w
+                };
+                if ui
+                    .add(
+                        Button::new(
+                            RichText::new("Take clean screenshot")
+                                .size(11.5)
+                                .color(TEXT_PRIMARY)
+                                .strong(),
+                        )
+                        .fill(BG_RAISED)
+                        .stroke(Stroke::new(1.0_f32, ACCENT))
+                        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                        .min_size(vec2(shot_w, 28.0)),
+                    )
+                    .on_hover_text("Capture raw pre-overlay frame → clipboard & screenshots folder")
+                    .clicked()
+                {
+                    action = ScreenshotUiAction::TakeScreenshot;
+                }
+                if allow_open_folder {
+                    let fw = (full_w - shot_w - 5.0).max(52.0);
+                    if ui
+                        .add(
+                            Button::new(RichText::new("Folder").size(11.0).color(TEXT_SECONDARY))
+                                .fill(BG_RAISED)
+                                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                                .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                                .min_size(vec2(fw, 28.0)),
+                        )
+                        .on_hover_text("Open configured screenshots folder in Explorer")
+                        .clicked()
+                    {
+                        action = ScreenshotUiAction::OpenFolder;
+                    }
+                }
+            });
+
+            if let Some((tex_id, tw, th)) = latest_thumb {
+                let ar = if tw > 0 && th > 0 {
+                    (tw as f32 / th as f32).clamp(0.5, 3.0)
+                } else {
+                    16.0 / 9.0
+                };
+                let draw_w = full_w.max(100.0);
+                let draw_h = (draw_w / ar).clamp(56.0, 140.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(draw_w, draw_h), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(rect, CornerRadius::same(4), BG_CHROME);
+                painter.image(
+                    tex_id,
+                    rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0_f32, HAIRLINE),
+                    StrokeKind::Inside,
+                );
+            }
+
+            if screenshots.is_empty() {
+                ui.label(
+                    RichText::new("No screenshots yet (raw capture feed, zero overlays)")
+                        .color(TEXT_MUTED)
+                        .size(10.5),
+                );
+            } else {
+                let show_count = screenshots.len().min(3);
+                for entry in &screenshots[..show_count] {
+                    Frame::new()
+                        .fill(BG_CHROME)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(6, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&entry.filename)
+                                        .font(FontId::monospace(10.0))
+                                        .color(TEXT_PRIMARY),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}×{} · {}",
+                                        entry.width, entry.height, entry.timestamp_label
+                                    ))
+                                    .font(FontId::monospace(9.5))
+                                    .color(TEXT_MUTED),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if ui.small_button("Copy").clicked() {
+                                    action = ScreenshotUiAction::CopyScreenshot(entry.id);
+                                }
+                                if ui.small_button("+ Overlay").clicked() {
+                                    action = ScreenshotUiAction::AddAsOverlay(entry.id);
+                                }
+                            });
+                        });
+                }
+
+                if screenshots.len() > 3 {
+                    ui.collapsing(format!("Older screenshots ({})", screenshots.len() - 3), |ui| {
+                        for entry in &screenshots[3..] {
+                            Frame::new()
+                                .fill(BG_CHROME)
+                                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(6, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(&entry.filename)
+                                            .font(FontId::monospace(10.0))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}×{}", entry.width, entry.height))
+                                                .font(FontId::monospace(9.5))
+                                                .color(TEXT_MUTED),
+                                        );
+                                        if ui.small_button("Copy").clicked() {
+                                            action = ScreenshotUiAction::CopyScreenshot(entry.id);
+                                        }
+                                        if ui.small_button("+ Overlay").clicked() {
+                                            action = ScreenshotUiAction::AddAsOverlay(entry.id);
+                                        }
+                                    });
+                                });
+                            ui.add_space(2.0);
+                        }
+                    });
+                }
+
+                ui.horizontal(|ui| {
+                    if ui.small_button("Clear list").clicked() {
+                        action = ScreenshotUiAction::ClearHistory;
+                    }
+                });
+            }
+        },
+    );
+
+    action
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPathField {
+    Recordings,
+    Screenshots,
+    Whisper,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsUiAction {
+    None,
+    BrowsePath(SettingsPathField),
+    OpenFolder(SettingsPathField),
+    SavePaths,
+    ResetPaths,
+    CheckUpdates,
+    InstallUpdate,
+    RestartApp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdaterStatusView<'a> {
+    Idle,
+    Checking,
+    UpToDate { checked_version: &'a str },
+    UpdateAvailable {
+        version: &'a str,
+        release_notes: &'a str,
+        asset_size_bytes: u64,
+    },
+    Downloading { version: &'a str, progress: f32 },
+    Installing { version: &'a str },
+    ReadyToRestart { version: &'a str },
+    Error(&'a str),
+}
+
+pub struct UpdaterView<'a> {
+    pub current_version: &'a str,
+    pub status: UpdaterStatusView<'a>,
+}
+
+/// Shared modal Settings window covering Storage Paths and In-App GitHub Release Self-Updater.
+pub fn settings_window(
+    ctx: &egui::Context,
+    open: &mut bool,
+    paths_draft: &mut StoragePaths,
+    can_edit_paths: bool,
+    allow_local_browse: bool,
+    updater: UpdaterView<'_>,
+) -> SettingsUiAction {
+    let mut action = SettingsUiAction::None;
+    let mut is_open = *open;
+
+    egui::Window::new("Settings")
+        .open(&mut is_open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(540.0)
+        .min_width(420.0)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .frame(
+            Frame::new()
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+                .corner_radius(CornerRadius::same(RADIUS_CARD))
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            // Section 1: Storage Paths
+            ui.label(
+                RichText::new("Storage Paths")
+                    .color(TEXT_PRIMARY)
+                    .size(13.5)
+                    .strong(),
+            );
+            if !can_edit_paths {
+                ui.label(
+                    RichText::new("Connect to Studio Node to view or change storage paths.")
+                        .color(TEXT_MUTED)
+                        .size(11.0),
+                );
+            }
+
+            ui.add_enabled_ui(can_edit_paths, |ui| {
+                let rows: [(&str, SettingsPathField, &mut String); 3] = [
+                    (
+                        "Recordings folder (Full & Hot MP4 / WAV / TXT)",
+                        SettingsPathField::Recordings,
+                        &mut paths_draft.recordings_dir,
+                    ),
+                    (
+                        "Screenshots folder (Clean PNG captures)",
+                        SettingsPathField::Screenshots,
+                        &mut paths_draft.screenshots_dir,
+                    ),
+                    (
+                        "Whisper folder (models & CUDA/CPU runtime)",
+                        SettingsPathField::Whisper,
+                        &mut paths_draft.whisper_dir,
+                    ),
+                ];
+
+                for (label, field, value) in rows {
+                    ui.label(RichText::new(label).color(TEXT_SECONDARY).size(11.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let reserve = if allow_local_browse { 132.0 } else { 0.0 };
+                        let edit_w = (ui.available_width() - reserve).max(160.0);
+                        ui.add(
+                            egui::TextEdit::singleline(value)
+                                .desired_width(edit_w)
+                                .font(FontId::monospace(11.5)),
+                        );
+                        if allow_local_browse {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Browse…").size(11.0).color(TEXT_PRIMARY),
+                                    )
+                                    .fill(BG_RAISED)
+                                    .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(vec2(66.0, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                action = SettingsUiAction::BrowsePath(field);
+                            }
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Open").size(11.0).color(TEXT_SECONDARY),
+                                    )
+                                    .fill(BG_RAISED)
+                                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(vec2(52.0, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                action = SettingsUiAction::OpenFolder(field);
+                            }
+                        }
+                    });
+                }
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if primary_button(ui, "Save paths", None).clicked() {
+                        action = SettingsUiAction::SavePaths;
+                    }
+                    if secondary_button(ui, "Reset defaults").clicked() {
+                        action = SettingsUiAction::ResetPaths;
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            // Section 2: Application Updates
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("App Updates")
+                        .color(TEXT_PRIMARY)
+                        .size(13.5)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(format!("v{}", updater.current_version))
+                        .font(FontId::monospace(11.0))
+                        .color(TEXT_MUTED),
+                );
+            });
+
+            match updater.status {
+                UpdaterStatusView::Idle => {
+                    ui.label(
+                        RichText::new("Check GitHub Releases for a newer version of studio-rs.")
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                    );
+                    if secondary_button(ui, "Check for updates").clicked() {
+                        action = SettingsUiAction::CheckUpdates;
+                    }
+                }
+                UpdaterStatusView::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Checking GitHub Releases…")
+                                .color(TEXT_SECONDARY)
+                                .size(11.5),
+                        );
+                    });
+                }
+                UpdaterStatusView::UpToDate { checked_version } => {
+                    ui.horizontal(|ui| {
+                        tally_badge(ui, TallyState::Live, &format!("Up to date (v{checked_version})"));
+                        if secondary_button(ui, "Check again").clicked() {
+                            action = SettingsUiAction::CheckUpdates;
+                        }
+                    });
+                }
+                UpdaterStatusView::UpdateAvailable {
+                    version,
+                    release_notes,
+                    asset_size_bytes,
+                } => {
+                    let size_mb = asset_size_bytes as f64 / (1024.0 * 1024.0);
+                    ui.horizontal(|ui| {
+                        tally_badge(ui, TallyState::Standby, &format!("v{version} available"));
+                        if asset_size_bytes > 0 {
+                            ui.label(
+                                RichText::new(format!("{size_mb:.1} MB"))
+                                    .font(FontId::monospace(10.5))
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+                    if !release_notes.is_empty() {
+                        Frame::new()
+                            .fill(BG_CHROME)
+                            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                            .corner_radius(CornerRadius::same(RADIUS_KEYCAP))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .id_salt("update_changelog_scroll")
+                                    .max_height(140.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(release_notes)
+                                                    .color(TEXT_SECONDARY)
+                                                    .size(11.0),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            });
+                    }
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "Download & install", None).clicked() {
+                            action = SettingsUiAction::InstallUpdate;
+                        }
+                        if secondary_button(ui, "Check again").clicked() {
+                            action = SettingsUiAction::CheckUpdates;
+                        }
+                    });
+                }
+                UpdaterStatusView::Downloading { version, progress } => {
+                    ui.label(
+                        RichText::new(format!("Downloading v{version}…"))
+                            .color(TEXT_SECONDARY)
+                            .size(11.5),
+                    );
+                    ui.add(
+                        egui::ProgressBar::new(progress.clamp(0.0, 1.0)).show_percentage(),
+                    );
+                }
+                UpdaterStatusView::Installing { version } => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(format!("Installing v{version}…"))
+                                .color(TEXT_SECONDARY)
+                                .size(11.5),
+                        );
+                    });
+                }
+                UpdaterStatusView::ReadyToRestart { version } => {
+                    tally_badge(
+                        ui,
+                        TallyState::Live,
+                        &format!("v{version} installed — restart to finish"),
+                    );
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "Restart now", None).clicked() {
+                            action = SettingsUiAction::RestartApp;
+                        }
+                    });
+                }
+                UpdaterStatusView::Error(msg) => {
+                    ui.label(RichText::new(msg).color(ALERT_RED).size(11.0));
+                    if secondary_button(ui, "Retry check").clicked() {
+                        action = SettingsUiAction::CheckUpdates;
+                    }
+                }
+            }
+        });
+
+    *open = is_open;
     action
 }

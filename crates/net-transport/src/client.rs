@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +28,7 @@ struct SharedClientState {
     status: Option<ConnectionStatus>,
     latest_state: Option<NodeStateSnapshot>,
     latest_preview: Option<PreviewPacket>,
+    incoming_events: VecDeque<ServerMessage>,
     preview_seq: u64,
     rtt_ms: f32,
 }
@@ -152,6 +154,13 @@ impl OperatorClient {
                                         seq,
                                     });
                                 }
+                                Ok(msg @ ServerMessage::ScreenshotData { .. }) => {
+                                    let mut g = shared_c.lock().unwrap();
+                                    if g.incoming_events.len() >= 16 {
+                                        g.incoming_events.pop_front();
+                                    }
+                                    g.incoming_events.push_back(msg);
+                                }
                                 Ok(ServerMessage::Pong(_)) => {
                                     let rtt = last_ping_sent.elapsed().as_secs_f32() * 1000.0;
                                     shared_c.lock().unwrap().rtt_ms = rtt;
@@ -211,6 +220,10 @@ impl OperatorClient {
         } else {
             None
         }
+    }
+
+    pub fn try_recv_event(&self) -> Option<ServerMessage> {
+        self.shared.lock().unwrap().incoming_events.pop_front()
     }
 
     pub fn disconnect(self) {

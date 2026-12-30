@@ -305,6 +305,10 @@ impl VideoCaptureHandle {
         }
     }
 
+    pub fn snapshot_latest_frame(&self) -> Option<VideoFrame> {
+        self.latest.lock().ok()?.as_ref().cloned()
+    }
+
     pub fn telemetry(&self) -> CaptureTelemetry {
         CaptureTelemetry {
             fps: f32::from_bits(self.fps_bits.load(Ordering::Relaxed)),

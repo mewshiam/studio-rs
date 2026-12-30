@@ -16,6 +16,33 @@ pub struct RecordedAudioChunk {
 
 type RecorderSink = (Arc<AtomicBool>, Arc<Mutex<Option<mpsc::SyncSender<RecordedAudioChunk>>>>);
 
+#[derive(Clone)]
+struct TalkbackLiveGate {
+    has_input: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
+    ptt_mode: Arc<AtomicBool>,
+    ptt_held: Arc<AtomicBool>,
+}
+
+impl TalkbackLiveGate {
+    fn is_live(&self) -> bool {
+        if !self.has_input.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.ptt_mode.load(Ordering::Relaxed) {
+            self.ptt_held.load(Ordering::Relaxed)
+        } else {
+            self.enabled.load(Ordering::Relaxed)
+        }
+    }
+}
+
+struct SecondarySink {
+    active: Arc<AtomicBool>,
+    tx: Arc<Mutex<Option<mpsc::SyncSender<RecordedAudioChunk>>>>,
+    gate: Option<TalkbackLiveGate>,
+}
+
 pub fn enumerate_audio_inputs() -> Vec<AudioDeviceInfo> {
     let host = cpal::default_host();
     let default_name = host
@@ -151,10 +178,18 @@ impl MixerState {
     }
 }
 
+struct PlaybackFeed {
+    prod: ringbuf::HeapProd<f32>,
+    resampler: ResamplerState,
+}
+
 pub struct AudioEngine {
     main_stream: Option<Stream>,
     talkback_stream: Option<Stream>,
+    record_stream: Option<Stream>,
     output_stream: Option<Stream>,
+    monitor_output_stream: Option<Stream>,
+    talkback_output_stream: Option<Stream>,
 
     active_input: Option<String>,
     active_output: Option<String>,
@@ -164,7 +199,14 @@ pub struct AudioEngine {
     muted: Arc<AtomicBool>,
     peak_bits: Arc<AtomicU32>,
 
+    monitor_output: Option<String>,
+    monitor_enabled: bool,
+    monitor_enabled_atomic: Arc<AtomicBool>,
+    monitor_gain_bits: Arc<AtomicU32>,
+    monitor_muted: Arc<AtomicBool>,
+
     talkback_input: Option<String>,
+    talkback_output: Option<String>,
     talkback_has_input: Arc<AtomicBool>,
     talkback_enabled: Arc<AtomicBool>,
     talkback_push_to_talk: Arc<AtomicBool>,
@@ -173,8 +215,12 @@ pub struct AudioEngine {
     talkback_ducking_bits: Arc<AtomicU32>,
     talkback_peak_bits: Arc<AtomicU32>,
 
+    record_input: Option<String>,
     recorder_active: Arc<AtomicBool>,
     recorder_tx: Arc<Mutex<Option<mpsc::SyncSender<RecordedAudioChunk>>>>,
+    full_rec_active: Arc<AtomicBool>,
+    full_rec_main_tx: Arc<Mutex<Option<mpsc::SyncSender<RecordedAudioChunk>>>>,
+    full_rec_tb_tx: Arc<Mutex<Option<mpsc::SyncSender<RecordedAudioChunk>>>>,
 }
 
 impl Default for AudioEngine {
@@ -188,7 +234,10 @@ impl AudioEngine {
         Self {
             main_stream: None,
             talkback_stream: None,
+            record_stream: None,
             output_stream: None,
+            monitor_output_stream: None,
+            talkback_output_stream: None,
             active_input: None,
             active_output: None,
             passthrough: false,
@@ -196,7 +245,13 @@ impl AudioEngine {
             gain_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             muted: Arc::new(AtomicBool::new(false)),
             peak_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            monitor_output: None,
+            monitor_enabled: false,
+            monitor_enabled_atomic: Arc::new(AtomicBool::new(false)),
+            monitor_gain_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            monitor_muted: Arc::new(AtomicBool::new(false)),
             talkback_input: None,
+            talkback_output: None,
             talkback_has_input: Arc::new(AtomicBool::new(false)),
             talkback_enabled: Arc::new(AtomicBool::new(false)),
             talkback_push_to_talk: Arc::new(AtomicBool::new(false)),
@@ -204,8 +259,12 @@ impl AudioEngine {
             talkback_gain_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             talkback_ducking_bits: Arc::new(AtomicU32::new(0.5f32.to_bits())),
             talkback_peak_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            record_input: None,
             recorder_active: Arc::new(AtomicBool::new(false)),
             recorder_tx: Arc::new(Mutex::new(None)),
+            full_rec_active: Arc::new(AtomicBool::new(false)),
+            full_rec_main_tx: Arc::new(Mutex::new(None)),
+            full_rec_tb_tx: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -213,6 +272,17 @@ impl AudioEngine {
         let active = sink.is_some();
         *self.recorder_tx.lock().unwrap() = sink;
         self.recorder_active.store(active, Ordering::Release);
+    }
+
+    pub fn set_full_recorder_sinks(
+        &self,
+        main_sink: Option<mpsc::SyncSender<RecordedAudioChunk>>,
+        tb_sink: Option<mpsc::SyncSender<RecordedAudioChunk>>,
+    ) {
+        let active = main_sink.is_some() || tb_sink.is_some();
+        *self.full_rec_main_tx.lock().unwrap() = main_sink;
+        *self.full_rec_tb_tx.lock().unwrap() = tb_sink;
+        self.full_rec_active.store(active, Ordering::Release);
     }
 
     pub fn active_input(&self) -> Option<String> {
@@ -239,8 +309,32 @@ impl AudioEngine {
         f32::from_bits(self.peak_bits.load(Ordering::Relaxed))
     }
 
+    pub fn monitor_output(&self) -> Option<String> {
+        self.monitor_output.clone()
+    }
+
+    pub fn monitor_enabled(&self) -> bool {
+        self.monitor_enabled
+    }
+
+    pub fn monitor_gain(&self) -> f32 {
+        f32::from_bits(self.monitor_gain_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn monitor_muted(&self) -> bool {
+        self.monitor_muted.load(Ordering::Relaxed)
+    }
+
     pub fn talkback_input(&self) -> Option<String> {
         self.talkback_input.clone()
+    }
+
+    pub fn talkback_output(&self) -> Option<String> {
+        self.talkback_output.clone()
+    }
+
+    pub fn record_input(&self) -> Option<String> {
+        self.record_input.clone()
     }
 
     pub fn talkback_enabled(&self) -> bool {
@@ -274,6 +368,7 @@ impl AudioEngine {
         f32::from_bits(self.talkback_peak_bits.load(Ordering::Relaxed))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn configure(
         &mut self,
         input_name: Option<String>,
@@ -281,19 +376,32 @@ impl AudioEngine {
         passthrough: bool,
         gain: f32,
         muted: bool,
+        monitor_output: Option<String>,
+        monitor_enabled: bool,
+        monitor_gain: f32,
+        monitor_muted: bool,
     ) {
         self.gain_bits
             .store(gain.clamp(0.0, 2.5).to_bits(), Ordering::Relaxed);
         self.muted.store(muted, Ordering::Relaxed);
         self.passthrough_atomic.store(passthrough, Ordering::Relaxed);
+        self.monitor_gain_bits
+            .store(monitor_gain.clamp(0.0, 2.5).to_bits(), Ordering::Relaxed);
+        self.monitor_muted.store(monitor_muted, Ordering::Relaxed);
+        self.monitor_enabled_atomic
+            .store(monitor_enabled, Ordering::Relaxed);
 
         let needs_rebuild = self.active_input != input_name
             || self.active_output != output_name
-            || self.passthrough != passthrough;
+            || self.passthrough != passthrough
+            || self.monitor_output != monitor_output
+            || self.monitor_enabled != monitor_enabled;
 
         self.active_input = input_name;
         self.active_output = output_name;
         self.passthrough = passthrough;
+        self.monitor_output = monitor_output;
+        self.monitor_enabled = monitor_enabled;
 
         if needs_rebuild {
             self.rebuild_streams();
@@ -303,6 +411,7 @@ impl AudioEngine {
     pub fn configure_talkback(
         &mut self,
         input_name: Option<String>,
+        output_name: Option<String>,
         enabled: bool,
         push_to_talk: bool,
         gain: f32,
@@ -319,10 +428,19 @@ impl AudioEngine {
             self.talkback_ptt_held.store(false, Ordering::Relaxed);
         }
 
-        let needs_rebuild = self.talkback_input != input_name;
+        let needs_rebuild =
+            self.talkback_input != input_name || self.talkback_output != output_name;
         self.talkback_input = input_name;
+        self.talkback_output = output_name;
 
         if needs_rebuild {
+            self.rebuild_streams();
+        }
+    }
+
+    pub fn configure_record_input(&mut self, record_input: Option<String>) {
+        if self.record_input != record_input {
+            self.record_input = record_input;
             self.rebuild_streams();
         }
     }
@@ -338,91 +456,164 @@ impl AudioEngine {
     fn rebuild_streams(&mut self) {
         self.main_stream = None;
         self.talkback_stream = None;
+        self.record_stream = None;
         self.output_stream = None;
+        self.monitor_output_stream = None;
+        self.talkback_output_stream = None;
         self.peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         self.talkback_peak_bits
             .store(0.0f32.to_bits(), Ordering::Relaxed);
         self.talkback_has_input.store(false, Ordering::Relaxed);
 
         let host = cpal::default_host();
-        let need_output =
-            (self.passthrough && self.active_input.is_some()) || self.talkback_input.is_some();
+        let err_fn = |err| warn!("audio stream error: {err}");
 
-        // Open output device metadata FIRST so both input streams resample cleanly to out_rate.
-        let out_setup = if need_output {
-            let out_device = if let Some(ref out_name) = self.active_output {
-                host.output_devices().ok().and_then(|mut it| {
-                    it.find(|d| d.name().ok().as_deref() == Some(out_name.as_str()))
-                })
+        // Resolve output devices up front so we can deduplicate identical physical outputs
+        // (preventing double-play echo when two selectors both point to System default).
+        let main_wants_user1 = self.passthrough && self.active_input.is_some();
+        let tb_wants_output = self.talkback_input.is_some();
+        let tb_has_custom_out = self.talkback_output.is_some();
+
+        let user1_setup = if main_wants_user1 || (tb_wants_output && !tb_has_custom_out) {
+            resolve_output_device(&host, self.active_output.as_deref(), "User 1 headphones")
+        } else {
+            None
+        };
+        let user1_name = user1_setup.as_ref().map(|(_, _, n)| n.clone());
+
+        let tb_custom_setup = if tb_wants_output && tb_has_custom_out {
+            resolve_output_device(&host, self.talkback_output.as_deref(), "talkback output")
+        } else {
+            None
+        };
+
+        // Talkback shares User 1 mixer when talkback_output is None or matches User 1's device.
+        let (tb_shares_user1, tb_dedicated_setup) = if !tb_wants_output {
+            (false, None)
+        } else if let Some(tb_dev) = tb_custom_setup {
+            if user1_name.as_deref() == Some(tb_dev.2.as_str()) {
+                (true, None)
             } else {
-                host.default_output_device()
-            };
-            match out_device {
-                Some(dev) => match dev.default_output_config() {
-                    Ok(cfg) => Some((dev, cfg)),
-                    Err(e) => {
-                        warn!("Audio output has no default config: {e}");
-                        None
-                    }
-                },
-                None => {
-                    warn!("No audio output device available for mixer/talkback");
+                (false, Some(tb_dev))
+            }
+        } else {
+            (user1_setup.is_some(), None)
+        };
+
+        // Studio monitor (System 2) receives System 1 capture ONLY (never talkback!).
+        let mon_wants_output = self.monitor_enabled && self.active_input.is_some();
+        let mon_setup = if mon_wants_output {
+            let resolved =
+                resolve_output_device(&host, self.monitor_output.as_deref(), "studio monitor");
+            match resolved {
+                Some(dev) if main_wants_user1 && user1_name.as_deref() == Some(dev.2.as_str()) => {
+                    info!(
+                        "Studio monitor matches User 1 headphones ('{}'); skipping duplicate stream",
+                        dev.2
+                    );
                     None
                 }
+                other => other,
             }
         } else {
             None
         };
 
-        let out_rate = out_setup
+        let user1_rate = user1_setup
             .as_ref()
-            .map(|(_, cfg)| cfg.sample_rate().0)
+            .map(|(_, cfg, _)| cfg.sample_rate().0)
             .unwrap_or(48_000);
-        let output_active = out_setup.is_some();
+        let mon_rate = mon_setup
+            .as_ref()
+            .map(|(_, cfg, _)| cfg.sample_rate().0)
+            .unwrap_or(48_000);
+        let tb_ded_rate = tb_dedicated_setup
+            .as_ref()
+            .map(|(_, cfg, _)| cfg.sample_rate().0)
+            .unwrap_or(48_000);
 
-        // Ring buffers hold ~60ms of interleaved stereo f32 at out_rate.
-        let main_rb_cap = ((out_rate as usize) * 2 * 60 / 1000).max(2048);
-        let tb_rb_cap = ((out_rate as usize) * 2 * 60 / 1000).max(2048);
+        let main_rb_cap = ((user1_rate as usize) * 2 * 60 / 1000).max(2048);
+        let tb_rb_cap = ((user1_rate as usize) * 2 * 60 / 1000).max(2048);
+        let mon_rb_cap = ((mon_rate as usize) * 2 * 60 / 1000).max(2048);
+        let tb_ded_rb_cap = ((tb_ded_rate as usize) * 2 * 60 / 1000).max(2048);
+
         let (main_prod, main_cons) = HeapRb::<f32>::new(main_rb_cap).split();
-        let (tb_prod, tb_cons) = HeapRb::<f32>::new(tb_rb_cap).split();
-        let max_main_queued = ((out_rate as usize) * 2 * 35 / 1000).max(1024);
-        let max_tb_queued = ((out_rate as usize) * 2 * 30 / 1000).max(1024);
+        let (tb_mix_prod, tb_mix_cons) = HeapRb::<f32>::new(tb_rb_cap).split();
+        let (mon_prod, mon_cons) = HeapRb::<f32>::new(mon_rb_cap).split();
+        let (tb_ded_prod, tb_ded_cons) = HeapRb::<f32>::new(tb_ded_rb_cap).split();
 
-        let err_fn = |err| warn!("audio stream error: {err}");
+        let max_main_queued = ((user1_rate as usize) * 2 * 35 / 1000).max(1024);
+        let max_tb_mix_queued = ((user1_rate as usize) * 2 * 30 / 1000).max(1024);
+        let max_mon_queued = ((mon_rate as usize) * 2 * 35 / 1000).max(1024);
+        let max_tb_ded_queued = ((tb_ded_rate as usize) * 2 * 30 / 1000).max(1024);
 
-        // 1. Main capture card input stream (tapped raw for Hot Recording; never includes talkback)
+        let rec_uses_dedicated = self
+            .record_input
+            .as_deref()
+            .is_some_and(|r| Some(r) != self.active_input.as_deref());
+
+        // 1. Main System 1 capture input stream (feeds User 1 headphones and/or Studio monitor at unity)
         if let Some(ref in_name) = self.active_input {
-            let target_rate = if output_active { out_rate } else { 0 };
-            let enqueue = output_active && self.passthrough;
-            let rec_sink = Some((
-                Arc::clone(&self.recorder_active),
-                Arc::clone(&self.recorder_tx),
-            ));
+            let mut feed_targets: Vec<(u32, ringbuf::HeapProd<f32>)> = Vec::with_capacity(2);
+            if user1_setup.is_some() && self.passthrough {
+                feed_targets.push((user1_rate, main_prod));
+            }
+            if mon_setup.is_some() {
+                feed_targets.push((mon_rate, mon_prod));
+            }
+            let rec_sink = if !rec_uses_dedicated {
+                Some((
+                    Arc::clone(&self.recorder_active),
+                    Arc::clone(&self.recorder_tx),
+                ))
+            } else {
+                None
+            };
+            let full_main_sink = Some(SecondarySink {
+                active: Arc::clone(&self.full_rec_active),
+                tx: Arc::clone(&self.full_rec_main_tx),
+                gate: None,
+            });
             self.main_stream = open_input_stream(
                 &host,
                 in_name,
-                target_rate,
-                main_prod,
+                feed_targets,
                 Arc::clone(&self.gain_bits),
                 Arc::clone(&self.peak_bits),
-                enqueue,
+                false,
                 rec_sink,
+                full_main_sink,
                 "main capture",
             );
         }
 
-        // 2. Talkback mic input stream (always metered; always enqueues when output is active)
+        // 2. Talkback mic input stream (pre-scales by talkback_gain; NEVER tapped by Hot Recorder)
         if let Some(ref tb_name) = self.talkback_input {
-            let target_rate = if output_active { out_rate } else { 0 };
+            let mut tb_targets: Vec<(u32, ringbuf::HeapProd<f32>)> = Vec::with_capacity(1);
+            if tb_shares_user1 {
+                tb_targets.push((user1_rate, tb_mix_prod));
+            } else if tb_dedicated_setup.is_some() {
+                tb_targets.push((tb_ded_rate, tb_ded_prod));
+            }
+            let full_tb_sink = Some(SecondarySink {
+                active: Arc::clone(&self.full_rec_active),
+                tx: Arc::clone(&self.full_rec_tb_tx),
+                gate: Some(TalkbackLiveGate {
+                    has_input: Arc::clone(&self.talkback_has_input),
+                    enabled: Arc::clone(&self.talkback_enabled),
+                    ptt_mode: Arc::clone(&self.talkback_push_to_talk),
+                    ptt_held: Arc::clone(&self.talkback_ptt_held),
+                }),
+            });
             let stream = open_input_stream(
                 &host,
                 tb_name,
-                target_rate,
-                tb_prod,
+                tb_targets,
                 Arc::clone(&self.talkback_gain_bits),
                 Arc::clone(&self.talkback_peak_bits),
-                output_active,
+                true,
                 None,
+                full_tb_sink,
                 "talkback mic",
             );
             if stream.is_some() {
@@ -433,14 +624,47 @@ impl AudioEngine {
             }
         }
 
-        // 3. Single shared output stream mixing main capture + one-way operator talkback
-        if let Some((out_device, out_supported)) = out_setup {
+        // 3. Dedicated Hot Record audio input stream (only when distinct from System 1 capture input)
+        if rec_uses_dedicated {
+            if let Some(ref rec_name) = self.record_input {
+                let rec_sink = Some((
+                    Arc::clone(&self.recorder_active),
+                    Arc::clone(&self.recorder_tx),
+                ));
+                let full_fallback_sink = if self.active_input.is_none() {
+                    Some(SecondarySink {
+                        active: Arc::clone(&self.full_rec_active),
+                        tx: Arc::clone(&self.full_rec_main_tx),
+                        gate: None,
+                    })
+                } else {
+                    None
+                };
+                let dummy_gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+                let dummy_peak = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+                self.record_stream = open_input_stream(
+                    &host,
+                    rec_name,
+                    Vec::new(),
+                    dummy_gain,
+                    dummy_peak,
+                    false,
+                    rec_sink,
+                    full_fallback_sink,
+                    "record audio",
+                );
+            }
+        }
+
+        // 4. User 1 Headphones output stream (mixes System 1 capture + optional Talkback)
+        if let Some((out_device, out_supported, out_name)) = user1_setup {
             let out_channels = out_supported.channels() as usize;
             let out_format = out_supported.sample_format();
             let out_cfg: StreamConfig = out_supported.into();
 
             let pass_flag = Arc::clone(&self.passthrough_atomic);
             let muted_flag = Arc::clone(&self.muted);
+            let main_gain = Arc::clone(&self.gain_bits);
             let tb_has = Arc::clone(&self.talkback_has_input);
             let tb_en = Arc::clone(&self.talkback_enabled);
             let tb_ptt_mode = Arc::clone(&self.talkback_push_to_talk);
@@ -448,8 +672,8 @@ impl AudioEngine {
             let tb_duck = Arc::clone(&self.talkback_ducking_bits);
 
             let mut main_cons = main_cons;
-            let mut tb_cons = tb_cons;
-            let mut mixer = MixerState::new(out_rate);
+            let mut tb_cons = tb_mix_cons;
+            let mut mixer = MixerState::new(user1_rate);
 
             let out_stream = match out_format {
                 SampleFormat::F32 => out_device.build_output_stream(
@@ -457,7 +681,9 @@ impl AudioEngine {
                     move |out: &mut [f32], _| {
                         let main_active = pass_flag.load(Ordering::Relaxed)
                             && !muted_flag.load(Ordering::Relaxed);
-                        let tb_live = tb_has.load(Ordering::Relaxed)
+                        let mg = f32::from_bits(main_gain.load(Ordering::Relaxed));
+                        let tb_live = tb_shares_user1
+                            && tb_has.load(Ordering::Relaxed)
                             && if tb_ptt_mode.load(Ordering::Relaxed) {
                                 tb_ptt_held.load(Ordering::Relaxed)
                             } else {
@@ -470,8 +696,9 @@ impl AudioEngine {
                             &mut main_cons,
                             &mut tb_cons,
                             max_main_queued,
-                            max_tb_queued,
+                            max_tb_mix_queued,
                             main_active,
+                            mg,
                             tb_live,
                             ducking,
                             &mut mixer,
@@ -486,7 +713,9 @@ impl AudioEngine {
                     move |out: &mut [i16], _| {
                         let main_active = pass_flag.load(Ordering::Relaxed)
                             && !muted_flag.load(Ordering::Relaxed);
-                        let tb_live = tb_has.load(Ordering::Relaxed)
+                        let mg = f32::from_bits(main_gain.load(Ordering::Relaxed));
+                        let tb_live = tb_shares_user1
+                            && tb_has.load(Ordering::Relaxed)
                             && if tb_ptt_mode.load(Ordering::Relaxed) {
                                 tb_ptt_held.load(Ordering::Relaxed)
                             } else {
@@ -499,8 +728,9 @@ impl AudioEngine {
                             &mut main_cons,
                             &mut tb_cons,
                             max_main_queued,
-                            max_tb_queued,
+                            max_tb_mix_queued,
                             main_active,
+                            mg,
                             tb_live,
                             ducking,
                             &mut mixer,
@@ -515,7 +745,9 @@ impl AudioEngine {
                     move |out: &mut [u16], _| {
                         let main_active = pass_flag.load(Ordering::Relaxed)
                             && !muted_flag.load(Ordering::Relaxed);
-                        let tb_live = tb_has.load(Ordering::Relaxed)
+                        let mg = f32::from_bits(main_gain.load(Ordering::Relaxed));
+                        let tb_live = tb_shares_user1
+                            && tb_has.load(Ordering::Relaxed)
                             && if tb_ptt_mode.load(Ordering::Relaxed) {
                                 tb_ptt_held.load(Ordering::Relaxed)
                             } else {
@@ -528,8 +760,9 @@ impl AudioEngine {
                             &mut main_cons,
                             &mut tb_cons,
                             max_main_queued,
-                            max_tb_queued,
+                            max_tb_mix_queued,
                             main_active,
+                            mg,
                             tb_live,
                             ducking,
                             &mut mixer,
@@ -540,8 +773,8 @@ impl AudioEngine {
                     None,
                 ),
                 _ => {
-                    warn!("Unsupported audio output format: {out_format:?}");
-                    return;
+                    warn!("Unsupported User 1 audio output format: {out_format:?}");
+                    Err(cpal::BuildStreamError::StreamConfigNotSupported)
                 }
             };
 
@@ -549,35 +782,231 @@ impl AudioEngine {
                 Ok(s) => {
                     if s.play().is_ok() {
                         info!(
-                            "Audio mixer output active on '{}' ({}Hz, {}ch)",
-                            out_device.name().unwrap_or_default(),
-                            out_rate,
-                            out_channels
+                            "User 1 headphones output active on '{out_name}' ({user1_rate}Hz, {out_channels}ch, tb_shared={tb_shares_user1})"
                         );
                         self.output_stream = Some(s);
                     }
                 }
-                Err(e) => warn!("Failed to open audio output: {e}"),
+                Err(e) => warn!("Failed to open User 1 audio output '{out_name}': {e}"),
+            }
+        }
+
+        // 5. Studio Monitor (System 2) output stream — System 1 capture ONLY (never talkback)
+        if let Some((mon_device, mon_supported, mon_name)) = mon_setup {
+            let mon_channels = mon_supported.channels() as usize;
+            let mon_format = mon_supported.sample_format();
+            let mon_cfg: StreamConfig = mon_supported.into();
+
+            let en_flag = Arc::clone(&self.monitor_enabled_atomic);
+            let mute_flag = Arc::clone(&self.monitor_muted);
+            let gain_flag = Arc::clone(&self.monitor_gain_bits);
+
+            let mon_stream = build_single_output_stream(
+                &mon_device,
+                &mon_cfg,
+                mon_format,
+                mon_channels,
+                mon_rate,
+                max_mon_queued,
+                move || {
+                    let active =
+                        en_flag.load(Ordering::Relaxed) && !mute_flag.load(Ordering::Relaxed);
+                    let g = f32::from_bits(gain_flag.load(Ordering::Relaxed));
+                    (active, g)
+                },
+                mon_cons,
+                err_fn,
+                "studio monitor",
+            );
+            if let Some(s) = mon_stream {
+                info!("Studio monitor output active on '{mon_name}' ({mon_rate}Hz, {mon_channels}ch)");
+                self.monitor_output_stream = Some(s);
+            }
+        }
+
+        // 6. Dedicated Talkback output stream (when Talkback targets a different device than User 1)
+        if let Some((tb_device, tb_supported, tb_name)) = tb_dedicated_setup {
+            let tb_channels = tb_supported.channels() as usize;
+            let tb_format = tb_supported.sample_format();
+            let tb_cfg: StreamConfig = tb_supported.into();
+
+            let tb_has = Arc::clone(&self.talkback_has_input);
+            let tb_en = Arc::clone(&self.talkback_enabled);
+            let tb_ptt_mode = Arc::clone(&self.talkback_push_to_talk);
+            let tb_ptt_held = Arc::clone(&self.talkback_ptt_held);
+
+            let tb_stream = build_single_output_stream(
+                &tb_device,
+                &tb_cfg,
+                tb_format,
+                tb_channels,
+                tb_ded_rate,
+                max_tb_ded_queued,
+                move || {
+                    let active = tb_has.load(Ordering::Relaxed)
+                        && if tb_ptt_mode.load(Ordering::Relaxed) {
+                            tb_ptt_held.load(Ordering::Relaxed)
+                        } else {
+                            tb_en.load(Ordering::Relaxed)
+                        };
+                    (active, 1.0)
+                },
+                tb_ded_cons,
+                err_fn,
+                "talkback output",
+            );
+            if let Some(s) = tb_stream {
+                info!("Dedicated talkback output active on '{tb_name}' ({tb_ded_rate}Hz, {tb_channels}ch)");
+                self.talkback_output_stream = Some(s);
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn open_input_stream<P>(
+fn resolve_output_device(
     host: &cpal::Host,
-    in_name: &str,
-    target_rate: u32,
-    mut prod: P,
-    gain_bits: Arc<AtomicU32>,
-    peak_bits: Arc<AtomicU32>,
-    enqueue: bool,
-    recorder_sink: Option<RecorderSink>,
+    name: Option<&str>,
+    role: &str,
+) -> Option<(cpal::Device, cpal::SupportedStreamConfig, String)> {
+    let dev = if let Some(out_name) = name {
+        host.output_devices().ok().and_then(|mut it| {
+            it.find(|d| d.name().ok().as_deref() == Some(out_name))
+        })
+    } else {
+        host.default_output_device()
+    };
+    let Some(dev) = dev else {
+        warn!("No audio output device available for {role}");
+        return None;
+    };
+    let resolved_name = dev.name().unwrap_or_else(|_| "Default output".to_string());
+    match dev.default_output_config() {
+        Ok(cfg) => Some((dev, cfg, resolved_name)),
+        Err(e) => {
+            warn!("Audio output '{resolved_name}' ({role}) has no default config: {e}");
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_output_stream<G, E>(
+    device: &cpal::Device,
+    cfg: &StreamConfig,
+    format: SampleFormat,
+    channels: usize,
+    out_rate: u32,
+    max_queued: usize,
+    state_fn: G,
+    mut cons: ringbuf::HeapCons<f32>,
+    err_fn: E,
     role: &str,
 ) -> Option<Stream>
 where
-    P: Producer<Item = f32> + Send + 'static,
+    G: Fn() -> (bool, f32) + Send + 'static,
+    E: FnMut(cpal::StreamError) + Send + 'static,
 {
+    let stream_res = match format {
+        SampleFormat::F32 => {
+            let mut gate_env = 0.0f32;
+            device.build_output_stream(
+                cfg,
+                move |out: &mut [f32], _| {
+                    let (active, gain) = state_fn();
+                    pull_single(
+                        out,
+                        channels,
+                        &mut cons,
+                        max_queued,
+                        active,
+                        gain,
+                        out_rate,
+                        &mut gate_env,
+                        |v| v,
+                    );
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let mut gate_env = 0.0f32;
+            device.build_output_stream(
+                cfg,
+                move |out: &mut [i16], _| {
+                    let (active, gain) = state_fn();
+                    pull_single(
+                        out,
+                        channels,
+                        &mut cons,
+                        max_queued,
+                        active,
+                        gain,
+                        out_rate,
+                        &mut gate_env,
+                        |v| v.to_sample::<i16>(),
+                    );
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let mut gate_env = 0.0f32;
+            device.build_output_stream(
+                cfg,
+                move |out: &mut [u16], _| {
+                    let (active, gain) = state_fn();
+                    pull_single(
+                        out,
+                        channels,
+                        &mut cons,
+                        max_queued,
+                        active,
+                        gain,
+                        out_rate,
+                        &mut gate_env,
+                        |v| v.to_sample::<u16>(),
+                    );
+                },
+                err_fn,
+                None,
+            )
+        }
+        _ => {
+            warn!("Unsupported {role} audio output format: {format:?}");
+            return None;
+        }
+    };
+
+    match stream_res {
+        Ok(s) => {
+            if s.play().is_ok() {
+                Some(s)
+            } else {
+                warn!("Failed to start {role} audio output stream");
+                None
+            }
+        }
+        Err(e) => {
+            warn!("Failed to open {role} audio output stream: {e}");
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_input_stream(
+    host: &cpal::Host,
+    in_name: &str,
+    feed_targets: Vec<(u32, ringbuf::HeapProd<f32>)>,
+    gain_bits: Arc<AtomicU32>,
+    peak_bits: Arc<AtomicU32>,
+    scale_feeds_by_gain: bool,
+    recorder_sink: Option<RecorderSink>,
+    secondary_sink: Option<SecondarySink>,
+    role: &str,
+) -> Option<Stream> {
     let in_device = host
         .input_devices()
         .ok()
@@ -596,8 +1025,14 @@ where
     let in_format = in_supported.sample_format();
     let in_cfg: StreamConfig = in_supported.into();
 
-    let out_rate = if target_rate > 0 { target_rate } else { in_rate };
-    let mut resampler = ResamplerState::new(in_rate, out_rate);
+    let mut feeds: Vec<PlaybackFeed> = feed_targets
+        .into_iter()
+        .map(|(target_rate, prod)| PlaybackFeed {
+            prod,
+            resampler: ResamplerState::new(in_rate, target_rate.max(1)),
+        })
+        .collect();
+    let feed_count = feeds.len();
     let err_fn = |err| warn!("audio stream error: {err}");
 
     let input_stream = match in_format {
@@ -608,12 +1043,12 @@ where
                     data.iter().copied(),
                     in_channels,
                     in_rate,
-                    &mut prod,
-                    &mut resampler,
+                    &mut feeds,
                     &gain_bits,
                     &peak_bits,
-                    enqueue,
+                    scale_feeds_by_gain,
                     recorder_sink.as_ref(),
+                    secondary_sink.as_ref(),
                 );
             },
             err_fn,
@@ -626,12 +1061,12 @@ where
                     data.iter().map(|s| s.to_sample::<f32>()),
                     in_channels,
                     in_rate,
-                    &mut prod,
-                    &mut resampler,
+                    &mut feeds,
                     &gain_bits,
                     &peak_bits,
-                    enqueue,
+                    scale_feeds_by_gain,
                     recorder_sink.as_ref(),
+                    secondary_sink.as_ref(),
                 );
             },
             err_fn,
@@ -644,12 +1079,12 @@ where
                     data.iter().map(|s| s.to_sample::<f32>()),
                     in_channels,
                     in_rate,
-                    &mut prod,
-                    &mut resampler,
+                    &mut feeds,
                     &gain_bits,
                     &peak_bits,
-                    enqueue,
+                    scale_feeds_by_gain,
                     recorder_sink.as_ref(),
+                    secondary_sink.as_ref(),
                 );
             },
             err_fn,
@@ -665,7 +1100,7 @@ where
         Ok(s) => {
             if s.play().is_ok() {
                 info!(
-                    "Audio {role} started on '{in_name}' ({in_rate}Hz -> {out_rate}Hz, {in_channels}ch)"
+                    "Audio {role} started on '{in_name}' ({in_rate}Hz, {in_channels}ch, {feed_count} feed(s))"
                 );
                 Some(s)
             } else {
@@ -681,25 +1116,33 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_interleaved<I, P>(
+fn push_interleaved<I>(
     samples: I,
     in_channels: usize,
     in_rate: u32,
-    prod: &mut P,
-    resampler: &mut ResamplerState,
+    feeds: &mut [PlaybackFeed],
     gain_bits: &AtomicU32,
     peak_bits: &AtomicU32,
-    enqueue: bool,
+    scale_feeds_by_gain: bool,
     recorder_sink: Option<&RecorderSink>,
+    secondary_sink: Option<&SecondarySink>,
 ) where
     I: Iterator<Item = f32>,
-    P: Producer<Item = f32>,
 {
     let gain = f32::from_bits(gain_bits.load(Ordering::Relaxed));
     let rec_gain = if gain > 0.01 { gain } else { 1.0 };
+    let feed_gain = if scale_feeds_by_gain { gain } else { 1.0 };
     let nch = in_channels.max(1);
     let record_now = recorder_sink.is_some_and(|(flag, _)| flag.load(Ordering::Relaxed));
+    let sec_now = secondary_sink.is_some_and(|s| {
+        s.active.load(Ordering::Relaxed) && s.gate.as_ref().is_none_or(|g| g.is_live())
+    });
     let mut rec_stereo = if record_now {
+        Vec::with_capacity(512)
+    } else {
+        Vec::new()
+    };
+    let mut sec_stereo = if sec_now {
         Vec::with_capacity(512)
     } else {
         Vec::new()
@@ -707,39 +1150,57 @@ fn push_interleaved<I, P>(
 
     let mut peak = 0.0f32;
     let mut ch = 0usize;
-    let mut left = 0.0f32;
     let mut raw_left = 0.0f32;
 
     for raw in samples {
-        let s = (raw * gain).clamp(-1.5, 1.5);
-        let rs = (raw * rec_gain).clamp(-1.0, 1.0);
-        let a = s.abs().min(1.0);
-        if a > peak {
-            peak = a;
+        let metered = (raw * rec_gain).abs().min(1.0);
+        if metered > peak {
+            peak = metered;
         }
+        let rs = (raw * rec_gain).clamp(-1.0, 1.0);
+        let fs = (raw * feed_gain).clamp(-1.5, 1.5);
+        let ss = if scale_feeds_by_gain {
+            fs.clamp(-1.0, 1.0)
+        } else {
+            rs
+        };
         if nch == 1 {
             if record_now {
                 rec_stereo.push(rs);
                 rec_stereo.push(rs);
             }
-            if enqueue {
-                resampler.push_frame(s, s, |ol, or| {
-                    let _ = prod.try_push(ol);
-                    let _ = prod.try_push(or);
+            if sec_now {
+                sec_stereo.push(ss);
+                sec_stereo.push(ss);
+            }
+            for feed in feeds.iter_mut() {
+                feed.resampler.push_frame(fs, fs, |ol, or| {
+                    let _ = feed.prod.try_push(ol);
+                    let _ = feed.prod.try_push(or);
                 });
             }
         } else if ch == 0 {
-            left = s;
-            raw_left = rs;
+            raw_left = raw;
         } else if ch == 1 {
+            let rl = (raw_left * rec_gain).clamp(-1.0, 1.0);
+            let fl = (raw_left * feed_gain).clamp(-1.5, 1.5);
+            let sl = if scale_feeds_by_gain {
+                fl.clamp(-1.0, 1.0)
+            } else {
+                rl
+            };
             if record_now {
-                rec_stereo.push(raw_left);
+                rec_stereo.push(rl);
                 rec_stereo.push(rs);
             }
-            if enqueue {
-                resampler.push_frame(left, s, |ol, or| {
-                    let _ = prod.try_push(ol);
-                    let _ = prod.try_push(or);
+            if sec_now {
+                sec_stereo.push(sl);
+                sec_stereo.push(ss);
+            }
+            for feed in feeds.iter_mut() {
+                feed.resampler.push_frame(fl, fs, |ol, or| {
+                    let _ = feed.prod.try_push(ol);
+                    let _ = feed.prod.try_push(or);
                 });
             }
         }
@@ -761,6 +1222,18 @@ fn push_interleaved<I, P>(
             }
         }
     }
+    if sec_now && !sec_stereo.is_empty() {
+        if let Some(sec) = secondary_sink {
+            if let Ok(guard) = sec.tx.try_lock() {
+                if let Some(ref tx) = *guard {
+                    let _ = tx.try_send(RecordedAudioChunk {
+                        sample_rate: in_rate,
+                        stereo_f32: sec_stereo,
+                    });
+                }
+            }
+        }
+    }
 
     // Smooth decay peak meter
     let prev = f32::from_bits(peak_bits.load(Ordering::Relaxed));
@@ -777,6 +1250,7 @@ fn pull_mixed<T, C1, C2, F>(
     max_main_queued: usize,
     max_tb_queued: usize,
     main_active: bool,
+    main_gain: f32,
     tb_live: bool,
     ducking: f32,
     mixer: &mut MixerState,
@@ -828,8 +1302,59 @@ fn pull_mixed<T, C1, C2, F>(
             duck_release_step,
         );
 
-        let l = soft_clip(ml * mixer.main_gate_env * mixer.duck_env + tl * mixer.tb_gate_env);
-        let r = soft_clip(mr * mixer.main_gate_env * mixer.duck_env + tr * mixer.tb_gate_env);
+        let l = soft_clip(
+            ml * mixer.main_gate_env * mixer.duck_env * main_gain + tl * mixer.tb_gate_env,
+        );
+        let r = soft_clip(
+            mr * mixer.main_gate_env * mixer.duck_env * main_gain + tr * mixer.tb_gate_env,
+        );
+
+        if ch == 1 {
+            frame[0] = convert((l + r) * 0.5);
+        } else {
+            frame[0] = convert(l);
+            frame[1] = convert(r);
+            for slot in frame.iter_mut().skip(2) {
+                *slot = convert(0.0);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pull_single<T, C, F>(
+    out: &mut [T],
+    out_channels: usize,
+    cons: &mut C,
+    max_queued: usize,
+    active: bool,
+    gain: f32,
+    out_rate: u32,
+    gate_env: &mut f32,
+    convert: F,
+) where
+    C: Consumer<Item = f32> + Observer,
+    F: Fn(f32) -> T,
+{
+    let queued = cons.occupied_len();
+    if queued > max_queued {
+        let drop_pairs = ((queued - max_queued) / 2) * 2;
+        cons.skip(drop_pairs);
+    }
+
+    let rate = out_rate.max(1) as f32;
+    let gate_step = 1.0 / (rate * 0.005).max(1.0); // ~5ms click-free ramp
+    let target = if active { 1.0 } else { 0.0 };
+
+    let ch = out_channels.max(1);
+    for frame in out.chunks_mut(ch) {
+        let sl = cons.try_pop().unwrap_or(0.0);
+        let sr = cons.try_pop().unwrap_or(sl);
+
+        *gate_env = ramp_toward(*gate_env, target, gate_step, gate_step);
+
+        let l = soft_clip(sl * *gate_env * gain);
+        let r = soft_clip(sr * *gate_env * gain);
 
         if ch == 1 {
             frame[0] = convert((l + r) * 0.5);
@@ -942,6 +1467,7 @@ mod tests {
             1000,
             1000,
             true,
+            1.0,
             false,
             0.5,
             &mut mixer,
@@ -962,6 +1488,7 @@ mod tests {
             1000,
             1000,
             true,
+            1.0,
             true,
             0.5,
             &mut mixer,
@@ -998,11 +1525,89 @@ mod tests {
             500,
             500,
             false,
+            1.0,
             true,
             0.5,
             &mut mixer,
             |v| v,
         );
         assert!((buf[38] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pull_mixed_independent_main_gain() {
+        let out_rate = 1000u32;
+        let (mut m_prod, mut m_cons) = HeapRb::<f32>::new(512).split();
+        let (mut t_prod, mut t_cons) = HeapRb::<f32>::new(512).split();
+        for _ in 0..40 {
+            let _ = m_prod.try_push(0.8);
+            let _ = m_prod.try_push(0.8);
+            let _ = t_prod.try_push(0.3);
+            let _ = t_prod.try_push(0.3);
+        }
+        let mut mixer = MixerState::new(out_rate);
+        let mut buf = vec![0.0f32; 40];
+        pull_mixed(
+            &mut buf,
+            2,
+            &mut m_cons,
+            &mut t_cons,
+            500,
+            500,
+            true,
+            0.25,
+            true,
+            0.0,
+            &mut mixer,
+            |v| v,
+        );
+        // After gates open: 0.8 * 0.25 + 0.3 = 0.5 (talkback NOT scaled by main_gain)
+        assert!(
+            (buf[38] - 0.5).abs() < 1e-4,
+            "expected 0.5 with independent main_gain, got {}",
+            buf[38]
+        );
+    }
+
+    #[test]
+    fn pull_single_click_free_ramp_and_gain() {
+        let out_rate = 1000u32; // 5ms = 5 samples
+        let (mut prod, mut cons) = HeapRb::<f32>::new(512).split();
+        for _ in 0..60 {
+            let _ = prod.try_push(0.8);
+            let _ = prod.try_push(-0.4);
+        }
+        let mut gate_env = 0.0f32;
+        let mut buf = vec![0.0f32; 40]; // 20 stereo frames
+        pull_single(
+            &mut buf,
+            2,
+            &mut cons,
+            500,
+            true,
+            0.5,
+            out_rate,
+            &mut gate_env,
+            |v| v,
+        );
+        assert!(buf[0] > 0.0 && buf[0] < 0.2);
+        assert!((buf[38] - 0.4).abs() < 1e-4);
+        assert!((buf[39] + 0.2).abs() < 1e-4);
+
+        // Ramp back down smoothly when deactivated
+        let mut buf_off = vec![0.0f32; 20];
+        pull_single(
+            &mut buf_off,
+            2,
+            &mut cons,
+            500,
+            false,
+            0.5,
+            out_rate,
+            &mut gate_env,
+            |v| v,
+        );
+        assert!(buf_off[0] > 0.0 && buf_off[0] < 0.4);
+        assert!((buf_off[18]).abs() < 1e-5);
     }
 }

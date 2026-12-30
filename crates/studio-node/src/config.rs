@@ -60,13 +60,31 @@ pub struct NodeConfig {
     pub audio_gain: f32,
 
     #[serde(default)]
+    pub monitor_output: Option<String>,
+    #[serde(default)]
+    pub monitor_enabled: bool,
+    #[serde(default = "default_gain")]
+    pub monitor_gain: f32,
+
+    #[serde(default)]
     pub talkback_input: Option<String>,
+    #[serde(default)]
+    pub talkback_output: Option<String>,
     #[serde(default)]
     pub talkback_push_to_talk: bool,
     #[serde(default = "default_gain")]
     pub talkback_gain: f32,
     #[serde(default = "default_ducking")]
     pub talkback_ducking: f32,
+
+    #[serde(default)]
+    pub record_audio_input: Option<String>,
+    #[serde(default)]
+    pub hide_cursor_on_display2: bool,
+    #[serde(default)]
+    pub auto_full_record: bool,
+    #[serde(default)]
+    pub storage_paths: protocol::StoragePaths,
 
     #[serde(default = "default_whisper_model_id")]
     pub whisper_model_id: String,
@@ -95,10 +113,18 @@ impl Default for NodeConfig {
             audio_output: None,
             audio_passthrough: false,
             audio_gain: default_gain(),
+            monitor_output: None,
+            monitor_enabled: false,
+            monitor_gain: default_gain(),
             talkback_input: None,
+            talkback_output: None,
             talkback_push_to_talk: false,
             talkback_gain: default_gain(),
             talkback_ducking: default_ducking(),
+            record_audio_input: None,
+            hide_cursor_on_display2: false,
+            auto_full_record: false,
+            storage_paths: protocol::StoragePaths::default(),
             whisper_model_id: default_whisper_model_id(),
             whisper_custom_model_path: None,
             whisper_language: default_whisper_language(),

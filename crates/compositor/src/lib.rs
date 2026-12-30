@@ -624,6 +624,7 @@ pub struct LocalMonitorTarget {
     pub height: u32,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
+    pub egui_view: wgpu::TextureView,
 }
 
 impl LocalMonitorTarget {
@@ -632,9 +633,17 @@ impl LocalMonitorTarget {
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
+        srgb_view_supported: bool,
     ) -> Self {
         let w = width.clamp(1, 3840);
         let h = height.clamp(1, 2160);
+        let srgb_format = format.add_srgb_suffix();
+        let use_srgb_view = srgb_view_supported && srgb_format != format;
+        let view_formats = if use_srgb_view {
+            vec![srgb_format]
+        } else {
+            Vec::new()
+        };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("local-monitor-tex"),
             size: wgpu::Extent3d {
@@ -647,14 +656,23 @@ impl LocalMonitorTarget {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+            view_formats: &view_formats,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let egui_view = if use_srgb_view {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(srgb_format),
+                ..Default::default()
+            })
+        } else {
+            texture.create_view(&wgpu::TextureViewDescriptor::default())
+        };
         Self {
             width: w,
             height: h,
             texture,
             view,
+            egui_view,
         }
     }
 }
@@ -827,6 +845,54 @@ impl PreviewReadback {
         self.pending[read_idx] = false;
         self.map_requested[read_idx] = false;
         Some(rgb)
+    }
+
+    /// Maps the alternate staging buffer if ready and returns tightly packed 4-byte pixel rows
+    /// `(width, height, is_bgra, pixels)` for composited full background recording.
+    pub fn try_take_pixels(&mut self, device: &wgpu::Device) -> Option<(u32, u32, bool, Vec<u8>)> {
+        let read_idx = 1 - self.write_idx;
+        if !self.pending[read_idx] {
+            return None;
+        }
+        let buf = &self.buffers[read_idx];
+        let slice = buf.slice(..);
+        if !self.map_requested[read_idx] {
+            let flag = std::sync::Arc::clone(&self.map_result[read_idx]);
+            flag.store(0, std::sync::atomic::Ordering::Release);
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let code = if res.is_ok() { 1 } else { 2 };
+                flag.store(code, std::sync::atomic::Ordering::Release);
+            });
+            self.map_requested[read_idx] = true;
+        }
+
+        device.poll(wgpu::Maintain::Poll);
+        let state = self.map_result[read_idx].load(std::sync::atomic::Ordering::Acquire);
+        if state == 0 {
+            return None;
+        }
+        if state == 2 {
+            self.pending[read_idx] = false;
+            self.map_requested[read_idx] = false;
+            return None;
+        }
+
+        let mapped = slice.get_mapped_range();
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = self.padded_bytes_per_row as usize;
+        let row_bytes = w * 4;
+        let mut packed = vec![0u8; row_bytes * h];
+        for y in 0..h {
+            let src = &mapped[y * stride..y * stride + row_bytes];
+            let dst = &mut packed[y * row_bytes..(y + 1) * row_bytes];
+            dst.copy_from_slice(src);
+        }
+        drop(mapped);
+        buf.unmap();
+        self.pending[read_idx] = false;
+        self.map_requested[read_idx] = false;
+        Some((self.width, self.height, self.is_bgra, packed))
     }
 }
 

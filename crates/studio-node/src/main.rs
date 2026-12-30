@@ -1,7 +1,9 @@
 mod config;
 mod win_projector;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +11,11 @@ use capture_win::audio::{
     enumerate_audio_inputs, enumerate_audio_outputs, find_preferred_input, AudioEngine,
 };
 use capture_win::hotkey::{GlobalHotkeyManager, HotkeyAction};
-use capture_win::recorder::HotRecorder;
+use capture_win::recorder::{CompositedFrame, FullRecorder, HotRecorder};
+use capture_win::screenshot::{save_clean_screenshot, scan_recent_screenshots};
+use capture_win::updater::{
+    cleanup_old_update_backups, relaunch_current_exe, AppUpdater, UpdateStatus, CURRENT_VERSION,
+};
 use capture_win::video::{enumerate_video_devices, find_preferred_device, VideoCaptureHandle};
 use capture_win::whisper::{WhisperConfig, WhisperManager};
 use capture_win::window_capture::{capture_window_rgba, downscale_rgba, enumerate_windows};
@@ -18,26 +24,29 @@ use compositor::{Compositor, LocalMonitorTarget, PreviewReadback};
 use config::NodeConfig;
 use net_transport::server::ServerHandle;
 use protocol::{
-    AudioDeviceInfo, CaptureDeviceInfo, ClientMessage, MonitorInfo, NodeStateSnapshot, OverlayId,
-    OverlayKind, OverlaySpec, OverlayTransform, TelemetrySnapshot, TextAlign, WindowInfo,
-    WindowOrigin, TEST_PATTERN_DEVICE_ID,
+    AudioDeviceInfo, CaptureDeviceInfo, ClientMessage, HotRecordState, MonitorInfo,
+    NodeStateSnapshot, OverlayId, OverlayKind, OverlaySpec, OverlayTransform, ScreenshotEntry,
+    ServerMessage, StoragePaths, TelemetrySnapshot, TextAlign, WindowInfo, WindowOrigin,
+    TEST_PATTERN_DEVICE_ID,
 };
 use studio_ui::canvas::{draw_program_monitor, ActiveDrag, MonitorTelemetryBar, MonitorViewState};
 use studio_ui::rtl;
 use studio_ui::theme::{
     apply_studio_theme, bar_divider, left_sidebar_frame, monitor_frame, paint_bottom_hairline,
     paint_left_hairline, paint_right_hairline, right_sidebar_frame, top_bar_frame, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    TEXT_PRIMARY, TEXT_SECONDARY, WARN_AMBER,
 };
 use studio_ui::widgets::{
-    bypass_button, capture_egui_hotkey, equal_action_row, hot_record_top_button,
-    hot_record_whisper_card, hotkey_row, layer_row, overlay_inspector, overlay_kind_tag,
-    primary_button, secondary_button, secondary_button_full, section_card, talkback_button,
-    tally_badge, vu_meter, HotRecordUiAction, HotkeyRowAction, LayerRowAction, TallyState,
+    bypass_button, capture_egui_hotkey, equal_action_row, full_record_top_button,
+    hot_record_top_button, hot_record_whisper_card, hotkey_row, layer_row, overlay_inspector,
+    overlay_kind_tag, primary_button, screenshot_top_button, screenshots_card, secondary_button,
+    secondary_button_full, section_card, settings_top_button, settings_window, talkback_button,
+    tally_badge, vu_meter, HotRecordUiAction, HotkeyRowAction, LayerRowAction, ScreenshotUiAction,
+    SettingsPathField, SettingsUiAction, TallyState, UpdaterStatusView, UpdaterView,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
-use win_projector::{apply_projector_styles, confine_cursor, detect_local_ips, set_keep_awake};
+use win_projector::{apply_projector_styles, detect_local_ips, set_keep_awake, Display2CursorShield};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
@@ -96,6 +105,7 @@ struct StudioApp {
     video_capture: VideoCaptureHandle,
     audio_engine: AudioEngine,
     hot_recorder: HotRecorder,
+    full_recorder: FullRecorder,
     whisper: WhisperManager,
     hotkeys: GlobalHotkeyManager,
     recording_hotkey: Option<HotkeySlot>,
@@ -115,6 +125,7 @@ struct StudioApp {
     projector_topmost: bool,
     confine_cursor_to_primary: bool,
     clean_feed_bypass: bool,
+    cursor_shield: Display2CursorShield,
 
     overlays: Vec<OverlaySpec>,
     selected_overlay: Option<OverlayId>,
@@ -130,6 +141,7 @@ struct StudioApp {
     device: Option<wgpu::Device>,
     queue: Option<wgpu::Queue>,
     surface_format: wgpu::TextureFormat,
+    monitor_srgb_view_supported: bool,
 
     control_win: Option<WindowSurface<'static>>,
     projector_win: Option<WindowSurface<'static>>,
@@ -138,6 +150,7 @@ struct StudioApp {
     local_monitor_egui_id: Option<egui::TextureId>,
     desired_monitor_size: (u32, u32),
     preview_readback: Option<PreviewReadback>,
+    full_record_readback: Option<PreviewReadback>,
 
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
@@ -150,17 +163,23 @@ struct StudioApp {
     render_fps: f32,
     frame_latency_ms: f32,
     last_preview_push: Instant,
+    last_full_record_push: Instant,
     last_state_push: Instant,
-    last_cursor_clip_active: bool,
     drag_state: Option<ActiveDrag>,
     monitor_view: MonitorViewState,
     status_banner: String,
     clipboard: Option<arboard::Clipboard>,
+    updater: AppUpdater,
+    settings_open: bool,
+    settings_paths_draft: StoragePaths,
+    screenshots: Vec<ScreenshotEntry>,
+    latest_screenshot_tex: Option<(egui::TextureHandle, u32, u32)>,
 }
 
 impl StudioApp {
     fn new(args: Args) -> anyhow::Result<Self> {
         let mut cfg = NodeConfig::load_or_create();
+        cfg.storage_paths = cfg.storage_paths.normalized();
         if let Some(p) = args.port {
             cfg.port = p;
         }
@@ -188,8 +207,20 @@ impl StudioApp {
             .audio_output
             .clone()
             .filter(|n| audio_outputs.iter().any(|d| &d.name == n));
+        let saved_mon_out = cfg
+            .monitor_output
+            .clone()
+            .filter(|n| audio_outputs.iter().any(|d| &d.name == n));
         let saved_tb_in = cfg
             .talkback_input
+            .clone()
+            .filter(|n| audio_inputs.iter().any(|d| &d.name == n));
+        let saved_tb_out = cfg
+            .talkback_output
+            .clone()
+            .filter(|n| audio_outputs.iter().any(|d| &d.name == n));
+        let saved_rec_in = cfg
+            .record_audio_input
             .clone()
             .filter(|n| audio_inputs.iter().any(|d| &d.name == n));
 
@@ -200,23 +231,35 @@ impl StudioApp {
             cfg.audio_passthrough,
             cfg.audio_gain,
             false,
+            saved_mon_out,
+            cfg.monitor_enabled,
+            cfg.monitor_gain,
+            false,
         );
         audio_engine.configure_talkback(
             saved_tb_in,
+            saved_tb_out,
             false,
             cfg.talkback_push_to_talk,
             cfg.talkback_gain,
             cfg.talkback_ducking,
         );
+        audio_engine.configure_record_input(saved_rec_in);
 
         let hot_recorder = HotRecorder::new();
+        let full_recorder = FullRecorder::new();
         let whisper = WhisperManager::new(WhisperConfig {
             model_id: cfg.whisper_model_id.clone(),
             custom_model_path: cfg.whisper_custom_model_path.clone(),
             language: cfg.whisper_language.clone(),
             use_cuda: cfg.whisper_use_cuda,
             auto_transcribe: cfg.whisper_auto_transcribe,
+            whisper_dir: cfg.storage_paths.whisper_dir.clone(),
         });
+        let updater = AppUpdater::new();
+        updater.check_for_updates(true);
+        let screenshots =
+            scan_recent_screenshots(Path::new(&cfg.storage_paths.screenshots_dir), 25);
 
         let hotkeys = GlobalHotkeyManager::new(
             cfg.clean_feed_hotkey.clone(),
@@ -226,8 +269,12 @@ impl StudioApp {
             None,
         );
 
+        let cursor_shield = Display2CursorShield::new();
         let local_windows = enumerate_windows();
         let local_ips = detect_local_ips();
+
+        let mut init_hr = whisper.snapshot(false, 0.0);
+        init_hr.auto_full_record = cfg.auto_full_record;
 
         let initial_state = NodeStateSnapshot {
             video_devices: video_devices.clone(),
@@ -240,23 +287,31 @@ impl StudioApp {
             audio_gain: audio_engine.gain(),
             audio_muted: audio_engine.muted(),
             audio_peak_level: 0.0,
+            monitor_output: audio_engine.monitor_output(),
+            monitor_enabled: audio_engine.monitor_enabled(),
+            monitor_gain: audio_engine.monitor_gain(),
+            monitor_muted: audio_engine.monitor_muted(),
             talkback_input: audio_engine.talkback_input(),
+            talkback_output: audio_engine.talkback_output(),
             talkback_enabled: audio_engine.talkback_enabled(),
             talkback_push_to_talk: audio_engine.talkback_push_to_talk(),
             talkback_live: audio_engine.talkback_live(),
             talkback_gain: audio_engine.talkback_gain(),
             talkback_ducking: audio_engine.talkback_ducking(),
             talkback_peak_level: 0.0,
+            record_audio_input: audio_engine.record_input(),
             monitors: Vec::new(),
             projector_monitor_index: 0,
             projector_enabled: false,
             projector_topmost: true,
-            confine_cursor_to_primary: false,
+            confine_cursor_to_primary: cfg.hide_cursor_on_display2,
             clean_feed_bypass: false,
             local_windows: local_windows.clone(),
             overlays: Vec::new(),
             telemetry: TelemetrySnapshot::default(),
-            hot_record: whisper.snapshot(false, 0.0),
+            hot_record: init_hr,
+            storage_paths: cfg.storage_paths.clone(),
+            screenshots: screenshots.clone(),
         };
 
         let server = ServerHandle::start(cfg.port, cfg.token.clone(), initial_state)?;
@@ -331,6 +386,8 @@ impl StudioApp {
         let token = cfg.token.clone();
         let auto_projector = cfg.auto_projector;
         let preferred_projector_monitor = cfg.preferred_projector_monitor;
+        let hide_cursor_on_display2 = cfg.hide_cursor_on_display2;
+        let settings_paths_draft = cfg.storage_paths.clone();
 
         Ok(Self {
             node_config: cfg,
@@ -342,6 +399,7 @@ impl StudioApp {
             video_capture,
             audio_engine,
             hot_recorder,
+            full_recorder,
             whisper,
             hotkeys,
             recording_hotkey: None,
@@ -357,8 +415,9 @@ impl StudioApp {
             projector_monitor_index: 0,
             projector_enabled: false,
             projector_topmost: true,
-            confine_cursor_to_primary: false,
+            confine_cursor_to_primary: hide_cursor_on_display2,
             clean_feed_bypass: false,
+            cursor_shield,
             overlays: Vec::new(),
             selected_overlay: None,
             local_window_targets,
@@ -371,6 +430,7 @@ impl StudioApp {
             device: None,
             queue: None,
             surface_format: wgpu::TextureFormat::Bgra8Unorm,
+            monitor_srgb_view_supported: false,
             control_win: None,
             projector_win: None,
             compositor: None,
@@ -378,6 +438,7 @@ impl StudioApp {
             local_monitor_egui_id: None,
             desired_monitor_size: (PREVIEW_W, PREVIEW_H),
             preview_readback: None,
+            full_record_readback: None,
             egui_ctx,
             egui_state: None,
             egui_renderer: None,
@@ -388,12 +449,17 @@ impl StudioApp {
             render_fps: 0.0,
             frame_latency_ms: 0.0,
             last_preview_push: Instant::now(),
+            last_full_record_push: Instant::now(),
             last_state_push: Instant::now(),
-            last_cursor_clip_active: false,
             drag_state: None,
             monitor_view: MonitorViewState::default(),
             status_banner: "Ready".to_string(),
             clipboard: arboard::Clipboard::new().ok(),
+            updater,
+            settings_open: false,
+            settings_paths_draft,
+            screenshots,
+            latest_screenshot_tex: None,
         })
     }
 
@@ -436,6 +502,7 @@ impl StudioApp {
             self.projector_monitor_index = default_ext;
         }
         self.monitors = list;
+        self.sync_cursor_shield();
     }
 
     fn refresh_devices(&mut self, event_loop: &ActiveEventLoop) {
@@ -445,6 +512,19 @@ impl StudioApp {
         self.local_windows = enumerate_windows();
         self.refresh_monitors(event_loop);
         self.push_state_now();
+    }
+
+    fn build_hot_record_state(&self) -> HotRecordState {
+        let mut hr = self.whisper.snapshot(
+            self.hot_recorder.is_recording(),
+            self.hot_recorder.elapsed_secs(),
+        );
+        hr.full_recording = self.full_recorder.is_recording();
+        hr.full_recording_elapsed_secs = self.full_recorder.elapsed_secs();
+        hr.auto_full_record = self.node_config.auto_full_record;
+        hr.full_recording_status = self.full_recorder.status_text();
+        hr.full_recording_last_path = self.full_recorder.last_path();
+        hr
     }
 
     fn build_snapshot(&self) -> NodeStateSnapshot {
@@ -460,13 +540,19 @@ impl StudioApp {
             audio_gain: self.audio_engine.gain(),
             audio_muted: self.audio_engine.muted(),
             audio_peak_level: self.audio_engine.peak_level(),
+            monitor_output: self.audio_engine.monitor_output(),
+            monitor_enabled: self.audio_engine.monitor_enabled(),
+            monitor_gain: self.audio_engine.monitor_gain(),
+            monitor_muted: self.audio_engine.monitor_muted(),
             talkback_input: self.audio_engine.talkback_input(),
+            talkback_output: self.audio_engine.talkback_output(),
             talkback_enabled: self.audio_engine.talkback_enabled(),
             talkback_push_to_talk: self.audio_engine.talkback_push_to_talk(),
             talkback_live: self.audio_engine.talkback_live(),
             talkback_gain: self.audio_engine.talkback_gain(),
             talkback_ducking: self.audio_engine.talkback_ducking(),
             talkback_peak_level: self.audio_engine.talkback_peak_level(),
+            record_audio_input: self.audio_engine.record_input(),
             monitors: self.monitors.clone(),
             projector_monitor_index: self.projector_monitor_index,
             projector_enabled: self.projector_enabled,
@@ -485,10 +571,9 @@ impl StudioApp {
                 signal_locked: cap.signal_locked,
                 connected_operators: self.server.connected_operators(),
             },
-            hot_record: self.whisper.snapshot(
-                self.hot_recorder.is_recording(),
-                self.hot_recorder.elapsed_secs(),
-            ),
+            hot_record: self.build_hot_record_state(),
+            storage_paths: self.node_config.storage_paths.clone(),
+            screenshots: self.screenshots.clone(),
         }
     }
 
@@ -506,21 +591,63 @@ impl StudioApp {
         );
     }
 
+    fn sync_cursor_shield(&self) {
+        let excluded = self.monitors.get(self.projector_monitor_index).map(|m| {
+            (m.x, m.y, m.x + m.width as i32, m.y + m.height as i32)
+        });
+        let allowed: Vec<(i32, i32, i32, i32)> = self
+            .monitors
+            .iter()
+            .filter(|m| m.index != self.projector_monitor_index)
+            .map(|m| (m.x, m.y, m.x + m.width as i32, m.y + m.height as i32))
+            .collect();
+        self.cursor_shield
+            .update(self.confine_cursor_to_primary, excluded, allowed);
+        if let Some(ref pwin) = self.projector_win {
+            pwin.window
+                .set_cursor_visible(!self.confine_cursor_to_primary);
+        }
+    }
+
     fn toggle_hot_record(&mut self) {
         if self.hot_recorder.is_recording() {
             self.hot_recorder
                 .stop_async(&self.video_capture, &self.audio_engine);
-            self.status_banner = "Stopping recording & finalizing…".to_string();
+            self.status_banner = "Stopping hot recording & finalizing…".to_string();
         } else {
+            let rec_dir = self.node_config.storage_paths.recordings_dir.clone();
             match self
                 .hot_recorder
-                .start(&self.video_capture, &self.audio_engine)
+                .start(&self.video_capture, &self.audio_engine, Path::new(&rec_dir))
             {
                 Ok(path) => {
-                    self.status_banner = format!("Recording raw feed → {}", path.display());
+                    self.status_banner = format!("Hot recording raw feed → {}", path.display());
                 }
                 Err(e) => {
-                    self.status_banner = format!("Record start failed: {e}");
+                    self.status_banner = format!("Hot record start failed: {e}");
+                }
+            }
+        }
+    }
+
+    fn toggle_full_record(&mut self) {
+        if self.full_recorder.is_recording() {
+            self.full_recorder.stop_async(&self.audio_engine);
+            self.full_record_readback = None;
+            self.status_banner = "Stopping full background recording…".to_string();
+        } else {
+            let rec_dir = self.node_config.storage_paths.recordings_dir.clone();
+            match self
+                .full_recorder
+                .start(&self.audio_engine, Path::new(&rec_dir))
+            {
+                Ok(path) => {
+                    self.last_full_record_push = Instant::now() - Duration::from_millis(50);
+                    self.status_banner =
+                        format!("Full background recording → {}", path.display());
+                }
+                Err(e) => {
+                    self.status_banner = format!("Full record start failed: {e}");
                 }
             }
         }
@@ -546,7 +673,148 @@ impl StudioApp {
             language,
             use_cuda,
             auto_transcribe,
+            whisper_dir: self.node_config.storage_paths.whisper_dir.clone(),
         });
+    }
+
+    fn apply_storage_paths(&mut self, paths: StoragePaths) {
+        let normalized = paths.normalized();
+        let shot_dir_changed =
+            normalized.screenshots_dir != self.node_config.storage_paths.screenshots_dir;
+        self.node_config.storage_paths = normalized.clone();
+        self.settings_paths_draft = normalized.clone();
+        self.save_config();
+
+        let cur = self.whisper.config();
+        self.whisper.configure(WhisperConfig {
+            whisper_dir: normalized.whisper_dir.clone(),
+            ..cur
+        });
+
+        if shot_dir_changed {
+            self.screenshots =
+                scan_recent_screenshots(Path::new(&normalized.screenshots_dir), 25);
+            self.latest_screenshot_tex = None;
+        }
+        self.status_banner = "Saved storage paths".to_string();
+    }
+
+    fn update_latest_screenshot_thumb(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        let (tw, th, thumb) = downscale_rgba(rgba, width, height, 480, 270);
+        let img = egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &thumb);
+        let handle = self.egui_ctx.load_texture(
+            "latest-screenshot-thumb",
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        self.latest_screenshot_tex = Some((handle, tw, th));
+    }
+
+    fn take_clean_screenshot(&mut self) {
+        let Some(frame) = self.video_capture.snapshot_latest_frame() else {
+            self.status_banner = "No video frame available yet for screenshot".to_string();
+            return;
+        };
+        let shot_dir = self.node_config.storage_paths.screenshots_dir.clone();
+        match save_clean_screenshot(&frame, Path::new(&shot_dir)) {
+            Ok((entry, rgba, png_bytes)) => {
+                if let Some(cb) = self.clipboard.as_mut() {
+                    let _ = cb.set_image(arboard::ImageData {
+                        width: entry.width as usize,
+                        height: entry.height as usize,
+                        bytes: Cow::Borrowed(&rgba),
+                    });
+                }
+                self.update_latest_screenshot_thumb(entry.width, entry.height, &rgba);
+                self.screenshots.insert(0, entry.clone());
+                self.screenshots.truncate(25);
+                self.server.broadcast_event(ServerMessage::ScreenshotData {
+                    entry: entry.clone(),
+                    png_bytes,
+                    copy_to_clipboard: true,
+                });
+                self.status_banner = format!("Saved clean screenshot → {}", entry.filename);
+                self.push_state_now();
+            }
+            Err(e) => {
+                self.status_banner = format!("Screenshot failed: {e}");
+            }
+        }
+    }
+
+    fn copy_screenshot_by_id(&mut self, id: Uuid) {
+        let Some(entry) = self.screenshots.iter().find(|s| s.id == id).cloned() else {
+            self.status_banner = "Screenshot entry not found".to_string();
+            return;
+        };
+        match image::open(&entry.file_path) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let raw = rgba.into_raw();
+                if let Some(cb) = self.clipboard.as_mut() {
+                    if let Err(e) = cb.set_image(arboard::ImageData {
+                        width: w as usize,
+                        height: h as usize,
+                        bytes: Cow::Borrowed(&raw),
+                    }) {
+                        self.status_banner = format!("Clipboard copy failed: {e}");
+                        return;
+                    }
+                }
+                self.update_latest_screenshot_thumb(w, h, &raw);
+                self.status_banner = format!("Copied {} to clipboard", entry.filename);
+            }
+            Err(e) => {
+                self.status_banner = format!("Failed to read screenshot: {e}");
+            }
+        }
+    }
+
+    fn add_screenshot_overlay_by_id(&mut self, id: Uuid) {
+        let Some(entry) = self.screenshots.iter().find(|s| s.id == id).cloned() else {
+            self.status_banner = "Screenshot entry not found".to_string();
+            return;
+        };
+        match image::open(&entry.file_path) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let ov_id = Uuid::new_v4();
+                let aspect = (h as f32 / w.max(1) as f32).clamp(0.15, 2.0);
+                let box_w = 0.34f32;
+                let box_h = (box_w * aspect * (16.0 / 9.0)).clamp(0.08, 0.7);
+                self.overlays.push(OverlaySpec {
+                    id: ov_id,
+                    name: entry.filename.clone(),
+                    kind: OverlayKind::Image {
+                        name: entry.filename.clone(),
+                        width: w,
+                        height: h,
+                    },
+                    transform: OverlayTransform {
+                        x: 0.12,
+                        y: 0.12,
+                        width: box_w,
+                        height: box_h,
+                        z_index: (self.overlays.len() as i32 + 1) * 10,
+                        ..Default::default()
+                    },
+                });
+                self.selected_overlay = Some(ov_id);
+                let _ = self.pending_rgba_tx.send(PendingRgba {
+                    overlay_id: ov_id,
+                    width: w,
+                    height: h,
+                    rgba: rgba.into_raw(),
+                });
+                self.status_banner = format!("Added {} as overlay", entry.filename);
+                self.push_state_now();
+            }
+            Err(e) => {
+                self.status_banner = format!("Failed to read screenshot: {e}");
+            }
+        }
     }
 
     fn process_global_hotkeys(&mut self) {
@@ -593,12 +861,9 @@ impl StudioApp {
         if !self.projector_enabled {
             if self.projector_win.take().is_some() {
                 set_keep_awake(false);
-                if self.last_cursor_clip_active {
-                    confine_cursor(None);
-                    self.last_cursor_clip_active = false;
-                }
                 info!("Clean projector closed");
             }
+            self.sync_cursor_shield();
             return;
         }
 
@@ -616,6 +881,8 @@ impl StudioApp {
             let _ = pwin
                 .window
                 .request_inner_size(PhysicalSize::new(target_mon.width, target_mon.height));
+            pwin.window
+                .set_cursor_visible(!self.confine_cursor_to_primary);
             apply_projector_styles(&pwin.window, self.projector_topmost);
         } else {
             let attrs = Window::default_attributes()
@@ -626,7 +893,7 @@ impl StudioApp {
                 .with_inner_size(PhysicalSize::new(target_mon.width, target_mon.height));
             match event_loop.create_window(attrs) {
                 Ok(w) => {
-                    w.set_cursor_visible(false);
+                    w.set_cursor_visible(!self.confine_cursor_to_primary);
                     apply_projector_styles(&w, self.projector_topmost);
                     let window = Arc::new(w);
                     // SAFETY: Window Arc lives inside WindowSurface and is dropped after surface.
@@ -670,16 +937,7 @@ impl StudioApp {
             }
         }
 
-        // Update optional cursor confinement to primary monitor
-        if self.confine_cursor_to_primary {
-            if let Some(primary) = self.monitors.iter().find(|m| m.is_primary) {
-                confine_cursor(Some((primary.x, primary.y, primary.width, primary.height)));
-                self.last_cursor_clip_active = true;
-            }
-        } else if self.last_cursor_clip_active {
-            confine_cursor(None);
-            self.last_cursor_clip_active = false;
-        }
+        self.sync_cursor_shield();
     }
 
     fn process_network_commands(&mut self, event_loop: &ActiveEventLoop) {
@@ -701,18 +959,35 @@ impl StudioApp {
                     passthrough,
                     gain,
                     muted,
+                    monitor_output,
+                    monitor_enabled,
+                    monitor_gain,
+                    monitor_muted,
                 } => {
-                    self.audio_engine
-                        .configure(input.clone(), output.clone(), passthrough, gain, muted);
+                    self.audio_engine.configure(
+                        input.clone(),
+                        output.clone(),
+                        passthrough,
+                        gain,
+                        muted,
+                        monitor_output.clone(),
+                        monitor_enabled,
+                        monitor_gain,
+                        monitor_muted,
+                    );
                     self.node_config.audio_input = input;
                     self.node_config.audio_output = output;
                     self.node_config.audio_passthrough = passthrough;
                     self.node_config.audio_gain = gain;
+                    self.node_config.monitor_output = monitor_output;
+                    self.node_config.monitor_enabled = monitor_enabled;
+                    self.node_config.monitor_gain = monitor_gain;
                     self.save_config();
                     state_dirty = true;
                 }
                 ClientMessage::SetTalkbackConfig {
                     input,
+                    output,
                     enabled,
                     push_to_talk,
                     gain,
@@ -721,6 +996,7 @@ impl StudioApp {
                     let ptt_changed = self.audio_engine.talkback_push_to_talk() != push_to_talk;
                     self.audio_engine.configure_talkback(
                         input.clone(),
+                        output.clone(),
                         enabled,
                         push_to_talk,
                         gain,
@@ -732,6 +1008,7 @@ impl StudioApp {
                         self.remote_ptt_held = false;
                     }
                     self.node_config.talkback_input = input;
+                    self.node_config.talkback_output = output;
                     self.node_config.talkback_push_to_talk = push_to_talk;
                     self.node_config.talkback_gain = gain;
                     self.node_config.talkback_ducking = ducking;
@@ -739,6 +1016,12 @@ impl StudioApp {
                     if ptt_changed {
                         hotkey_dirty = true;
                     }
+                    state_dirty = true;
+                }
+                ClientMessage::SetRecordAudioInput(rec_in) => {
+                    self.audio_engine.configure_record_input(rec_in.clone());
+                    self.node_config.record_audio_input = rec_in;
+                    self.save_config();
                     state_dirty = true;
                 }
                 ClientMessage::SetTalkbackPtt(held) => {
@@ -755,9 +1038,12 @@ impl StudioApp {
                     confine_cursor_to_primary,
                 } => {
                     self.projector_enabled = enabled;
-                    self.projector_monitor_index = monitor_index.min(self.monitors.len().saturating_sub(1));
+                    self.projector_monitor_index =
+                        monitor_index.min(self.monitors.len().saturating_sub(1));
                     self.projector_topmost = topmost;
                     self.confine_cursor_to_primary = confine_cursor_to_primary;
+                    self.node_config.hide_cursor_on_display2 = confine_cursor_to_primary;
+                    self.save_config();
                     projector_dirty = true;
                     state_dirty = true;
                 }
@@ -767,6 +1053,15 @@ impl StudioApp {
                 }
                 ClientMessage::ToggleHotRecord => {
                     self.toggle_hot_record();
+                    state_dirty = true;
+                }
+                ClientMessage::ToggleFullRecord => {
+                    self.toggle_full_record();
+                    state_dirty = true;
+                }
+                ClientMessage::SetAutoFullRecord(auto) => {
+                    self.node_config.auto_full_record = auto;
+                    self.save_config();
                     state_dirty = true;
                 }
                 ClientMessage::SetWhisperConfig {
@@ -795,6 +1090,32 @@ impl StudioApp {
                 }
                 ClientMessage::ClearTranscriptHistory => {
                     self.whisper.clear_history();
+                    state_dirty = true;
+                }
+                ClientMessage::SetStoragePaths(paths) => {
+                    self.apply_storage_paths(paths);
+                    state_dirty = true;
+                }
+                ClientMessage::TakeScreenshot => {
+                    self.take_clean_screenshot();
+                }
+                ClientMessage::RequestScreenshotData {
+                    id,
+                    copy_to_clipboard,
+                } => {
+                    if let Some(entry) = self.screenshots.iter().find(|s| s.id == id).cloned() {
+                        if let Ok(png_bytes) = std::fs::read(&entry.file_path) {
+                            self.server.broadcast_event(ServerMessage::ScreenshotData {
+                                entry,
+                                png_bytes,
+                                copy_to_clipboard,
+                            });
+                        }
+                    }
+                }
+                ClientMessage::ClearScreenshotHistory => {
+                    self.screenshots.clear();
+                    self.latest_screenshot_tex = None;
                     state_dirty = true;
                 }
                 ClientMessage::UpsertOverlay(mut spec) => {
@@ -1052,11 +1373,16 @@ impl StudioApp {
                 .as_ref()
                 .is_none_or(|m| m.width != target_size.0 || m.height != target_size.1);
             if needs_resize {
-                let target =
-                    LocalMonitorTarget::new(device, self.surface_format, target_size.0, target_size.1);
+                let target = LocalMonitorTarget::new(
+                    device,
+                    self.surface_format,
+                    target_size.0,
+                    target_size.1,
+                    self.monitor_srgb_view_supported,
+                );
                 egui_renderer.update_egui_texture_from_wgpu_texture(
                     device,
-                    &target.view,
+                    &target.egui_view,
                     wgpu::FilterMode::Nearest,
                     mon_id,
                 );
@@ -1177,6 +1503,61 @@ impl StudioApp {
             self.server.publish_preview(w, h, now_ms(), jpeg);
         }
 
+        // 6b. Full Background Recording GPU readback (~30 fps, composited video + overlays, never zoomed)
+        if self.full_recorder.is_recording() {
+            let cap = self.video_capture.telemetry();
+            let rec_w = if cap.width >= 640 {
+                (cap.width & !1).clamp(640, 1920)
+            } else {
+                1920
+            };
+            let rec_h = if cap.height >= 360 {
+                (cap.height & !1).clamp(360, 1080)
+            } else {
+                1080
+            };
+            let need_new_rb = self
+                .full_record_readback
+                .as_ref()
+                .is_none_or(|rb| rb.width != rec_w || rb.height != rec_h);
+            if need_new_rb {
+                self.full_record_readback =
+                    Some(PreviewReadback::new(device, self.surface_format, rec_w, rec_h));
+            }
+            if let Some(rb) = self.full_record_readback.as_mut() {
+                if self.last_full_record_push.elapsed() >= Duration::from_millis(33) {
+                    let mut full_enc =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("full-record-encoder"),
+                        });
+                    compositor.render_to_view(
+                        queue,
+                        &mut full_enc,
+                        &rb.view,
+                        (rb.width, rb.height),
+                        &self.overlays,
+                        !self.clean_feed_bypass,
+                        false,
+                        [0.0, 0.0, 1.0, 1.0],
+                    );
+                    rb.enqueue_copy(&mut full_enc);
+                    queue.submit(Some(full_enc.finish()));
+                    self.last_full_record_push = Instant::now();
+                }
+                if let Some((w, h, is_bgra, pixels)) = rb.try_take_pixels(device) {
+                    self.full_recorder.push_frame(CompositedFrame {
+                        width: w,
+                        height: h,
+                        is_bgra,
+                        pixels,
+                        captured_at: Instant::now(),
+                    });
+                }
+            }
+        } else if self.full_record_readback.is_some() {
+            self.full_record_readback = None;
+        }
+
         // 7. Render Display 1 Control UI (egui)
         self.render_control_window(event_loop);
 
@@ -1231,6 +1612,7 @@ impl StudioApp {
 
         let raw_input = egui_state.take_egui_input(&cwin.window);
         let mut need_projector_sync = false;
+        let mut need_cursor_shield_sync = false;
         let mut need_state_push = false;
         let mut need_hotkey_sync = false;
         let mut need_config_save = false;
@@ -1239,9 +1621,18 @@ impl StudioApp {
         let mut need_paste_img = false;
         let mut need_load_img = false;
         let mut need_toggle_record = false;
+        let mut need_toggle_full_record = false;
         let mut need_browse_whisper_model = false;
         let mut pending_whisper_cfg: Option<(String, Option<String>, String, bool, bool)> = None;
         let mut pending_transcript_overlay: Option<String> = None;
+        let mut pending_record_audio_in: Option<Option<String>> = None;
+        let mut pending_auto_full_record: Option<bool> = None;
+        let mut need_take_screenshot = false;
+        let mut need_open_screenshots_folder = false;
+        let mut pending_copy_screenshot: Option<Uuid> = None;
+        let mut pending_overlay_screenshot: Option<Uuid> = None;
+        let mut need_clear_screenshots = false;
+        let mut pending_settings_action: Option<SettingsUiAction> = None;
 
         let cf_hk_label = self
             .node_config
@@ -1261,6 +1652,14 @@ impl StudioApp {
             .as_ref()
             .map(|b| b.display_label())
             .unwrap_or_default();
+
+        let hr_state = self.build_hot_record_state();
+        let rec_in_cur = self.audio_engine.record_input();
+        let upd_status = self.updater.status();
+        let has_update_badge = matches!(
+            upd_status,
+            UpdateStatus::UpdateAvailable(_) | UpdateStatus::ReadyToRestart { .. }
+        );
 
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             // Capture hotkey binding when recording mode is active
@@ -1360,6 +1759,13 @@ impl StudioApp {
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
+                                if settings_top_button(ui, has_update_badge).clicked() {
+                                    self.settings_open = !self.settings_open;
+                                    if self.settings_open {
+                                        self.settings_paths_draft =
+                                            self.node_config.storage_paths.clone();
+                                    }
+                                }
                                 if bypass_button(ui, self.clean_feed_bypass, &cf_hk_label).clicked()
                                 {
                                     self.clean_feed_bypass = !self.clean_feed_bypass;
@@ -1374,6 +1780,18 @@ impl StudioApp {
                                 .clicked()
                                 {
                                     need_toggle_record = true;
+                                }
+                                if full_record_top_button(
+                                    ui,
+                                    self.full_recorder.is_recording(),
+                                    self.full_recorder.elapsed_secs(),
+                                )
+                                .clicked()
+                                {
+                                    need_toggle_full_record = true;
+                                }
+                                if screenshot_top_button(ui).clicked() {
+                                    need_take_screenshot = true;
                                 }
 
                                 bar_divider(ui);
@@ -1617,22 +2035,24 @@ impl StudioApp {
                         let mut passthrough = self.audio_engine.passthrough();
                         let mut gain = self.audio_engine.gain();
                         let mut muted = self.audio_engine.muted();
+                        let mut mon_out = self.audio_engine.monitor_output();
+                        let mut mon_enabled = self.audio_engine.monitor_enabled();
+                        let mut mon_gain = self.audio_engine.monitor_gain();
+                        let mut mon_muted = self.audio_engine.monitor_muted();
                         let mut audio_changed = false;
                         let peak = self.audio_engine.peak_level().clamp(0.0, 1.0);
 
-                        let mut mute_header = muted;
-                        let mut mute_header_changed = false;
                         section_card(
                             ui,
                             "Audio mixer",
-                            |ui| {
-                                if ui.checkbox(&mut mute_header, "Mute").changed() {
-                                    mute_header_changed = true;
-                                }
-                            },
+                            |_ui| {},
                             |ui| {
                                 ui.spacing_mut().item_spacing.y = 4.0;
-                                ui.label(egui::RichText::new("Input").color(TEXT_MUTED).size(11.5));
+                                ui.label(
+                                    egui::RichText::new("System 1 input (Capture)")
+                                        .color(TEXT_MUTED)
+                                        .size(11.5),
+                                );
                                 egui::ComboBox::from_id_salt("audio_in")
                                     .selected_text(in_sel.as_deref().unwrap_or("None"))
                                     .truncate()
@@ -1655,9 +2075,28 @@ impl StudioApp {
                                             }
                                         }
                                     });
+                                ui.add_space(2.0);
+                                vu_meter(ui, peak);
 
                                 ui.add_space(4.0);
-                                ui.label(egui::RichText::new("Output").color(TEXT_MUTED).size(11.5));
+                                ui.separator();
+                                ui.add_space(2.0);
+
+                                // User 1 Headphones (Direct passthrough + optional talkback mix)
+                                ui.label(
+                                    egui::RichText::new("User 1 headphones (Direct)")
+                                        .color(TEXT_SECONDARY)
+                                        .size(11.5)
+                                        .strong(),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut passthrough, "Send to User 1").changed() {
+                                        audio_changed = true;
+                                    }
+                                    if ui.checkbox(&mut muted, "Mute").changed() {
+                                        audio_changed = true;
+                                    }
+                                });
                                 egui::ComboBox::from_id_salt("audio_out")
                                     .selected_text(out_sel.as_deref().unwrap_or("System default"))
                                     .truncate()
@@ -1683,10 +2122,6 @@ impl StudioApp {
                                             }
                                         }
                                     });
-
-                                if ui.checkbox(&mut passthrough, "Monitor passthrough").changed() {
-                                    audio_changed = true;
-                                }
                                 if ui
                                     .add(
                                         egui::Slider::new(&mut gain, 0.0..=2.0)
@@ -1697,15 +2132,82 @@ impl StudioApp {
                                 {
                                     audio_changed = true;
                                 }
+
                                 ui.add_space(4.0);
-                                vu_meter(ui, if muted { 0.0 } else { peak });
+                                ui.separator();
+                                ui.add_space(2.0);
+
+                                // Studio Monitor (System 2) — System 1 capture ONLY (never talkback)
+                                ui.label(
+                                    egui::RichText::new("Studio monitor (System 2)")
+                                        .color(TEXT_SECONDARY)
+                                        .size(11.5)
+                                        .strong(),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(&mut mon_enabled, "Monitor on System 2")
+                                        .changed()
+                                    {
+                                        audio_changed = true;
+                                    }
+                                    if ui.checkbox(&mut mon_muted, "Mute").changed() {
+                                        audio_changed = true;
+                                    }
+                                });
+                                egui::ComboBox::from_id_salt("mon_audio_out")
+                                    .selected_text(mon_out.as_deref().unwrap_or("System default"))
+                                    .truncate()
+                                    .width((ui.available_width() - 2.0).max(120.0))
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(mon_out.is_none(), "System default")
+                                            .clicked()
+                                        {
+                                            mon_out = None;
+                                            audio_changed = true;
+                                        }
+                                        for d in &self.audio_outputs {
+                                            if ui
+                                                .selectable_label(
+                                                    mon_out.as_deref() == Some(&d.name),
+                                                    &d.name,
+                                                )
+                                                .clicked()
+                                            {
+                                                mon_out = Some(d.name.clone());
+                                                audio_changed = true;
+                                            }
+                                        }
+                                    });
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut mon_gain, 0.0..=2.0)
+                                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                            .text("Gain"),
+                                    )
+                                    .changed()
+                                {
+                                    audio_changed = true;
+                                }
+                                if passthrough
+                                    && mon_enabled
+                                    && outputs_resolve_same(
+                                        out_sel.as_deref(),
+                                        mon_out.as_deref(),
+                                        &self.audio_outputs,
+                                    )
+                                {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Same output as User 1 — duplicate stream skipped to prevent echo",
+                                        )
+                                        .color(WARN_AMBER)
+                                        .size(10.5),
+                                    );
+                                }
                             },
                         );
-
-                        if mute_header_changed {
-                            muted = mute_header;
-                            audio_changed = true;
-                        }
 
                         if audio_changed {
                             self.audio_engine.configure(
@@ -1714,11 +2216,18 @@ impl StudioApp {
                                 passthrough,
                                 gain,
                                 muted,
+                                mon_out.clone(),
+                                mon_enabled,
+                                mon_gain,
+                                mon_muted,
                             );
                             self.node_config.audio_input = in_sel;
                             self.node_config.audio_output = out_sel;
                             self.node_config.audio_passthrough = passthrough;
                             self.node_config.audio_gain = gain;
+                            self.node_config.monitor_output = mon_out;
+                            self.node_config.monitor_enabled = mon_enabled;
+                            self.node_config.monitor_gain = mon_gain;
                             need_config_save = true;
                             need_state_push = true;
                         }
@@ -1727,6 +2236,7 @@ impl StudioApp {
 
                         // Talkback (One-way: System 2 mic -> User 1 headphones)
                         let mut tb_in = self.audio_engine.talkback_input();
+                        let mut tb_out = self.audio_engine.talkback_output();
                         let mut tb_enabled = self.audio_engine.talkback_enabled();
                         let mut tb_ptt = self.audio_engine.talkback_push_to_talk();
                         let tb_live = self.audio_engine.talkback_live();
@@ -1753,7 +2263,7 @@ impl StudioApp {
                             |ui| {
                                 ui.spacing_mut().item_spacing.y = 4.0;
                                 ui.label(
-                                    egui::RichText::new("Microphone")
+                                    egui::RichText::new("Microphone (Input)")
                                         .color(TEXT_MUTED)
                                         .size(11.5),
                                 );
@@ -1776,6 +2286,42 @@ impl StudioApp {
                                                 .clicked()
                                             {
                                                 tb_in = Some(d.name.clone());
+                                                tb_changed = true;
+                                            }
+                                        }
+                                    });
+
+                                ui.label(
+                                    egui::RichText::new("Playback (Output)")
+                                        .color(TEXT_MUTED)
+                                        .size(11.5),
+                                );
+                                egui::ComboBox::from_id_salt("tb_out")
+                                    .selected_text(
+                                        tb_out.as_deref().unwrap_or("Same as User 1 headphones"),
+                                    )
+                                    .truncate()
+                                    .width((ui.available_width() - 2.0).max(120.0))
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                tb_out.is_none(),
+                                                "Same as User 1 headphones",
+                                            )
+                                            .clicked()
+                                        {
+                                            tb_out = None;
+                                            tb_changed = true;
+                                        }
+                                        for d in &self.audio_outputs {
+                                            if ui
+                                                .selectable_label(
+                                                    tb_out.as_deref() == Some(&d.name),
+                                                    &d.name,
+                                                )
+                                                .clicked()
+                                            {
+                                                tb_out = Some(d.name.clone());
                                                 tb_changed = true;
                                             }
                                         }
@@ -1837,6 +2383,7 @@ impl StudioApp {
                         if tb_changed {
                             self.audio_engine.configure_talkback(
                                 tb_in.clone(),
+                                tb_out.clone(),
                                 tb_enabled,
                                 tb_ptt,
                                 tb_gain,
@@ -1848,6 +2395,7 @@ impl StudioApp {
                                 self.remote_ptt_held = false;
                             }
                             self.node_config.talkback_input = tb_in;
+                            self.node_config.talkback_output = tb_out;
                             self.node_config.talkback_push_to_talk = tb_ptt;
                             self.node_config.talkback_gain = tb_gain;
                             self.node_config.talkback_ducking = tb_duck;
@@ -1900,6 +2448,7 @@ impl StudioApp {
                                             {
                                                 self.projector_monitor_index = m.index;
                                                 need_projector_sync = true;
+                                                need_cursor_shield_sync = true;
                                                 need_state_push = true;
                                             }
                                         }
@@ -1914,12 +2463,30 @@ impl StudioApp {
                                 if ui
                                     .checkbox(
                                         &mut self.confine_cursor_to_primary,
-                                        "Confine cursor to primary",
+                                        "Hide S2 cursor on Display 2",
+                                    )
+                                    .on_hover_text(
+                                        "Keeps System 2's mouse cursor off the monitor sent to System 1 (works globally)",
                                     )
                                     .changed()
                                 {
-                                    need_projector_sync = true;
+                                    self.node_config.hide_cursor_on_display2 =
+                                        self.confine_cursor_to_primary;
+                                    need_config_save = true;
+                                    need_cursor_shield_sync = true;
+                                    if self.projector_enabled {
+                                        need_projector_sync = true;
+                                    }
                                     need_state_push = true;
+                                }
+                                if self.confine_cursor_to_primary && self.monitors.len() < 2 {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Connect a 2nd monitor on System 2 to shield cursor",
+                                        )
+                                        .color(TEXT_MUTED)
+                                        .size(10.5),
+                                    );
                                 }
                                 ui.add_space(6.0);
                                 let full_w = ui.available_width();
@@ -1944,15 +2511,27 @@ impl StudioApp {
 
                         ui.add_space(10.0);
 
-                        // Hot Recording & Offline Whisper Large
-                        let hr_state = self.whisper.snapshot(
-                            self.hot_recorder.is_recording(),
-                            self.hot_recorder.elapsed_secs(),
-                        );
-                        match hot_record_whisper_card(ui, &hr_state, &hr_hk_label, true) {
+                        // Recording (Full Background + Hot Raw) & Offline Whisper Large
+                        match hot_record_whisper_card(
+                            ui,
+                            &hr_state,
+                            &self.audio_inputs,
+                            rec_in_cur.as_deref(),
+                            &hr_hk_label,
+                            true,
+                        ) {
                             HotRecordUiAction::None => {}
                             HotRecordUiAction::ToggleRecord => {
                                 need_toggle_record = true;
+                            }
+                            HotRecordUiAction::ToggleFullRecord => {
+                                need_toggle_full_record = true;
+                            }
+                            HotRecordUiAction::SetAutoFullRecord(auto) => {
+                                pending_auto_full_record = Some(auto);
+                            }
+                            HotRecordUiAction::SetRecordAudioInput(val) => {
+                                pending_record_audio_in = Some(val);
                             }
                             HotRecordUiAction::UpdateConfig {
                                 model_id,
@@ -1990,6 +2569,32 @@ impl StudioApp {
                             HotRecordUiAction::ClearHistory => {
                                 self.whisper.clear_history();
                                 need_state_push = true;
+                            }
+                        }
+
+                        ui.add_space(10.0);
+
+                        // Clean capture-card Screenshots (no overlays)
+                        let shot_thumb = self
+                            .latest_screenshot_tex
+                            .as_ref()
+                            .map(|(t, w, h)| (t.id(), *w, *h));
+                        match screenshots_card(ui, &self.screenshots, shot_thumb, true) {
+                            ScreenshotUiAction::None => {}
+                            ScreenshotUiAction::TakeScreenshot => {
+                                need_take_screenshot = true;
+                            }
+                            ScreenshotUiAction::CopyScreenshot(id) => {
+                                pending_copy_screenshot = Some(id);
+                            }
+                            ScreenshotUiAction::AddAsOverlay(id) => {
+                                pending_overlay_screenshot = Some(id);
+                            }
+                            ScreenshotUiAction::OpenFolder => {
+                                need_open_screenshots_folder = true;
+                            }
+                            ScreenshotUiAction::ClearHistory => {
+                                need_clear_screenshots = true;
                             }
                         }
 
@@ -2119,6 +2724,48 @@ impl StudioApp {
                         need_state_push = true;
                     }
                 });
+
+            if self.settings_open {
+                let status_view = match &upd_status {
+                    UpdateStatus::Idle => UpdaterStatusView::Idle,
+                    UpdateStatus::Checking => UpdaterStatusView::Checking,
+                    UpdateStatus::UpToDate { checked_version } => UpdaterStatusView::UpToDate {
+                        checked_version: checked_version.as_str(),
+                    },
+                    UpdateStatus::UpdateAvailable(info) => UpdaterStatusView::UpdateAvailable {
+                        version: info.version.as_str(),
+                        release_notes: info.release_notes.as_str(),
+                        asset_size_bytes: info.asset_size_bytes,
+                    },
+                    UpdateStatus::Downloading { version, progress } => {
+                        UpdaterStatusView::Downloading {
+                            version: version.as_str(),
+                            progress: *progress,
+                        }
+                    }
+                    UpdateStatus::Installing { version } => UpdaterStatusView::Installing {
+                        version: version.as_str(),
+                    },
+                    UpdateStatus::ReadyToRestart { version } => UpdaterStatusView::ReadyToRestart {
+                        version: version.as_str(),
+                    },
+                    UpdateStatus::Error(msg) => UpdaterStatusView::Error(msg.as_str()),
+                };
+                let act = settings_window(
+                    ctx,
+                    &mut self.settings_open,
+                    &mut self.settings_paths_draft,
+                    true,
+                    true,
+                    UpdaterView {
+                        current_version: CURRENT_VERSION,
+                        status: status_view,
+                    },
+                );
+                if act != SettingsUiAction::None {
+                    pending_settings_action = Some(act);
+                }
+            }
         });
 
         // Paint egui into Display 1 surface
@@ -2181,8 +2828,26 @@ impl StudioApp {
         if need_hotkey_sync {
             self.sync_hotkeys();
         }
+        if need_cursor_shield_sync {
+            self.sync_cursor_shield();
+        }
         if need_toggle_record {
             self.toggle_hot_record();
+            need_state_push = true;
+        }
+        if need_toggle_full_record {
+            self.toggle_full_record();
+            need_state_push = true;
+        }
+        if let Some(auto) = pending_auto_full_record {
+            self.node_config.auto_full_record = auto;
+            self.save_config();
+            need_state_push = true;
+        }
+        if let Some(rec_in) = pending_record_audio_in {
+            self.audio_engine.configure_record_input(rec_in.clone());
+            self.node_config.record_audio_input = rec_in;
+            self.save_config();
             need_state_push = true;
         }
         if let Some((model_id, custom_model_path, language, use_cuda, auto_transcribe)) =
@@ -2219,6 +2884,86 @@ impl StudioApp {
                 );
                 self.status_banner = format!("Selected local Whisper model: {p}");
                 need_state_push = true;
+            }
+        }
+        if need_take_screenshot {
+            self.take_clean_screenshot();
+        }
+        if need_open_screenshots_folder {
+            open_folder(Path::new(&self.node_config.storage_paths.screenshots_dir));
+        }
+        if let Some(id) = pending_copy_screenshot {
+            self.copy_screenshot_by_id(id);
+        }
+        if let Some(id) = pending_overlay_screenshot {
+            self.add_screenshot_overlay_by_id(id);
+        }
+        if need_clear_screenshots {
+            self.screenshots.clear();
+            self.latest_screenshot_tex = None;
+            need_state_push = true;
+        }
+        if let Some(act) = pending_settings_action {
+            match act {
+                SettingsUiAction::None => {}
+                SettingsUiAction::BrowsePath(field) => {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        let p = folder.to_string_lossy().to_string();
+                        match field {
+                            SettingsPathField::Recordings => {
+                                self.settings_paths_draft.recordings_dir = p;
+                            }
+                            SettingsPathField::Screenshots => {
+                                self.settings_paths_draft.screenshots_dir = p;
+                            }
+                            SettingsPathField::Whisper => {
+                                self.settings_paths_draft.whisper_dir = p;
+                            }
+                        }
+                    }
+                }
+                SettingsUiAction::OpenFolder(field) => {
+                    let target = match field {
+                        SettingsPathField::Recordings => &self.settings_paths_draft.recordings_dir,
+                        SettingsPathField::Screenshots => &self.settings_paths_draft.screenshots_dir,
+                        SettingsPathField::Whisper => &self.settings_paths_draft.whisper_dir,
+                    };
+                    open_folder(Path::new(target));
+                }
+                SettingsUiAction::SavePaths => {
+                    let draft = self.settings_paths_draft.clone();
+                    self.apply_storage_paths(draft);
+                    need_state_push = true;
+                }
+                SettingsUiAction::ResetPaths => {
+                    self.apply_storage_paths(StoragePaths::default());
+                    need_state_push = true;
+                }
+                SettingsUiAction::CheckUpdates => {
+                    self.updater.check_for_updates(false);
+                }
+                SettingsUiAction::InstallUpdate => {
+                    if let UpdateStatus::UpdateAvailable(info) = upd_status {
+                        self.updater.download_and_install(info);
+                    }
+                }
+                SettingsUiAction::RestartApp => {
+                    if self.hot_recorder.is_recording() {
+                        self.hot_recorder
+                            .stop_async(&self.video_capture, &self.audio_engine);
+                    }
+                    if self.full_recorder.is_recording() {
+                        self.full_recorder.stop_async(&self.audio_engine);
+                    }
+                    self.cursor_shield.update(false, None, Vec::new());
+                    set_keep_awake(false);
+                    match relaunch_current_exe() {
+                        Ok(()) => event_loop.exit(),
+                        Err(e) => {
+                            self.status_banner = format!("Restart failed: {e}");
+                        }
+                    }
+                }
             }
         }
         if need_paste_img {
@@ -2283,6 +3028,10 @@ impl ApplicationHandler for StudioApp {
             .copied()
             .find(|f| !f.is_srgb())
             .unwrap_or(caps.formats[0]);
+        let srgb_supported = adapter
+            .get_texture_format_features(format.add_srgb_suffix())
+            .allowed_usages
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING);
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -2297,12 +3046,13 @@ impl ApplicationHandler for StudioApp {
         surface.configure(&device, &config);
 
         let compositor = Compositor::new(&device, format);
-        let local_monitor = LocalMonitorTarget::new(&device, format, PREVIEW_W, PREVIEW_H);
+        let local_monitor =
+            LocalMonitorTarget::new(&device, format, PREVIEW_W, PREVIEW_H, srgb_supported);
         let preview_readback = PreviewReadback::new(&device, format, PREVIEW_W, PREVIEW_H);
         let mut egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
         let local_monitor_egui_id = egui_renderer.register_native_texture(
             &device,
-            &local_monitor.view,
+            &local_monitor.egui_view,
             wgpu::FilterMode::Nearest,
         );
 
@@ -2316,6 +3066,7 @@ impl ApplicationHandler for StudioApp {
         );
 
         self.surface_format = format;
+        self.monitor_srgb_view_supported = srgb_supported;
         self.adapter = Some(adapter);
         self.device = Some(device);
         self.queue = Some(queue);
@@ -2331,9 +3082,13 @@ impl ApplicationHandler for StudioApp {
             config,
         });
 
+        self.sync_cursor_shield();
         if self.auto_projector {
             self.projector_enabled = true;
             self.sync_projector_window(event_loop);
+        }
+        if self.node_config.auto_full_record {
+            self.toggle_full_record();
         }
         self.push_state_now();
     }
@@ -2365,7 +3120,10 @@ impl ApplicationHandler for StudioApp {
                         self.hot_recorder
                             .stop_async(&self.video_capture, &self.audio_engine);
                     }
-                    confine_cursor(None);
+                    if self.full_recorder.is_recording() {
+                        self.full_recorder.stop_async(&self.audio_engine);
+                    }
+                    self.cursor_shield.update(false, None, Vec::new());
                     set_keep_awake(false);
                     event_loop.exit();
                 }
@@ -2420,6 +3178,15 @@ impl ApplicationHandler for StudioApp {
             }
             self.push_state_now();
         }
+        if let Some(rec) = self.full_recorder.try_take_completed() {
+            if let Some(ref p) = rec.mp4_path {
+                self.status_banner =
+                    format!("Saved full recording {} ({:.1}s)", p.display(), rec.duration_secs);
+            } else if let Some(ref err) = rec.error {
+                self.status_banner = err.clone();
+            }
+            self.push_state_now();
+        }
         if self.remote_ptt_held && self.server.connected_operators() == 0 {
             self.remote_ptt_held = false;
             self.audio_engine
@@ -2460,6 +3227,15 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn outputs_resolve_same(a: Option<&str>, b: Option<&str>, outputs: &[AudioDeviceInfo]) -> bool {
+    let default_name = outputs.iter().find(|d| d.is_default).map(|d| d.name.as_str());
+    match (a.or(default_name), b.or(default_name)) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2467,7 +3243,27 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn open_folder(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(target_os = "windows")]
+    {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let _ = std::process::Command::new("explorer").arg(abs).spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    cleanup_old_update_backups();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -2479,7 +3275,7 @@ fn main() -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
     let mut app = StudioApp::new(args)?;
     event_loop.run_app(&mut app)?;
-    confine_cursor(None);
+    app.cursor_shield.update(false, None, Vec::new());
     set_keep_awake(false);
     Ok(())
 }

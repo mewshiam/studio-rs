@@ -7,3 +7,6 @@ operator_config.json
 .DS_Store
 Thumbs.db
 *.pdb
+/screenshots/
+*.exe.old
+/.update_staging/

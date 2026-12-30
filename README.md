@@ -35,12 +35,15 @@
 | Capability | `studio-node.exe` (System 2) | `operator-desk.exe` (System 3) |
 | --- | :---: | :---: |
 | **Low-latency Media Foundation capture** (`NV12` BT.709 GPU shader, `RGB32` fallback, `1080p60` test pattern) | ✅ | Remote select |
-| **Crisp physical-pixel Studio monitor** (4-tap RGSS WGSL downscaling + `100%–500%` cursor-anchored zoom/pan) | ✅ | ✅ (preview zoom) |
-| **Clean Display 2 Projector** (borderless, zero UI, hidden from taskbar/Alt+Tab, topmost, cursor clip, never zoomed) | ✅ | Remote toggle |
+| **Color-accurate physical-pixel Studio monitor** (sRGB-view gamma fix + BT.709 chroma scale + 4-tap RGSS + `100%–500%` zoom) | ✅ | ✅ (preview zoom) |
+| **Clean Display 2 Projector** (borderless, zero UI, topmost, **system-wide Cursor Shield**, never zoomed) | ✅ | Remote toggle |
 | **Overlay compositor** (Unicode / Persian RTL text, `Ctrl+V` paste images, files, live window capture) | ✅ | ✅ |
 | **Overlay Lock** (amber border, padlock toggle, blocks drag/resize/edit/delete via UI, `Delete`, and LAN) | ✅ | ✅ |
-| **One-way Operator Talkback** (System 2 mic → User 1 headphones, auto-ducking, Toggle & PTT, soft-clipping) | ✅ | Remote control |
-| **Hot Recording (Raw System 1)** (pre-overlay video + capture-only audio → `.mp4` H.264/AAC + 16 kHz `.wav`) | ✅ | Remote trigger |
+| **Per-section Audio Routing** (System 1 capture, User 1 direct headphones, independent Studio Monitor, Talkback output, Record input) | ✅ | Remote control |
+| **One-way Operator Talkback** (System 2 mic → User 1 headphones or dedicated output, auto-ducking, Toggle & PTT, soft-clipping) | ✅ | Remote control |
+| **Dual Recording Modes** (**Full background** composited + all audio `● Full`, & **Hot** raw System 1 `● Hot` / `F10` — simultaneous!) | ✅ | Remote trigger |
+| **Clean capture-card screenshots (`Shot`)** (raw pre-overlay frame → clipboard + PNG folder + history & thumbnail) | ✅ | Remote trigger & copy |
+| **Settings & in-app self-updater** (custom `recordings` / `screenshots` / `whisper` paths + GitHub Releases updater & changelog) | ✅ | ✅ |
 | **Local Offline Whisper Large** (CUDA + auto CPU `--no-gpu` fallback, 5 selectable models, repo mirror, `.txt` output) | ✅ | Full view & copy |
 | **System-wide Win32 global hotkeys** (`F8` Talkback, `F9` Clean Feed, `F10` Hot Record — customizable) | ✅ | ✅ |
 | **Authenticated LAN sync** (`TCP_NODELAY` + token auth + `720p Q85` preview stream) | Server | Client |
@@ -56,37 +59,47 @@ flowchart LR
 
     subgraph SN_BOX["System 2 — Capture, Mixer & GPU Compositor"]
         direction TB
-        D1["Display 1: Studio Control UI\n(100–500% Zoom/Pan, Overlays, Lock)"]
-        D2["Display 2: Clean Projector\n(User 1 Monitor — NEVER zoomed)"]
-        REC["Hot Recorder (Raw Tap)\nIMFSinkWriter MP4 + 16k WAV"]
+        D1["Display 1: Studio Control UI\n(sRGB Accurate, 100–500% Zoom/Pan)"]
+        D2["Display 2: Clean Projector\n(Cursor Shield, NEVER zoomed)"]
+        HOT["Hot Recorder (Raw Tap)\nIMFSinkWriter MP4 + 16k WAV"]
+        FULL["Full Background Recorder\n30fps Composited + All Audio"]
         WH["Local whisper-server.exe\n(CUDA -> Auto CPU Fallback)"]
-        MIX["Lock-Free Audio Mixer\n(Capture + One-Way Talkback)"]
-        REC --> WH
+        MIX["Lock-Free Audio Mixer\n(Dual Outputs + One-Way Talkback)"]
+        HOT --> WH
     end
 
     SN --> D1
     SN --> D2
-    SN --> REC
+    SN --> HOT
+    SN --> FULL
     SN --> MIX
 
     MIC["System 2 Operator Mic"] -. "One-Way Only\n(Auto-Ducking / PTT)" .-> MIX
-    MIX -- "Mixed Audio" --> HP["User 1 Headphones"]
+    MIX -- "Direct + Talkback" --> HP["User 1 Headphones"]
+    MIX -- "Capture Only (No Talkback)" --> MON["System 2 Studio Monitor"]
 
     OD["System 3: operator-desk.exe\n(Remote Control & Live Window Share)"] <-- "LAN TCP :9420\n(Token + bincode)" --> SN
 ```
 
 > **Strict isolation guarantees:**
 > - **Zoom & Pan** applies **only** to the operator's Studio preview (Display 1) — Display 2 (User 1's monitor) always stays at native full-frame 1:1.
-> - **Hot Recording** taps **raw System 1 video** (before overlays/zoom) and **raw System 1 audio** (never includes the operator talkback mic, works even when passthrough is off or muted).
-> - **Talkback** is strictly one-way (`Operator Mic → User 1 Headphones`) with zero audio returned into the operator mic.
+> - **Cursor Shield (`Hide S2 cursor on Display 2`)** uses a system-wide `WH_MOUSE_LL` hook (plus 16 ms UIPI fallback) so System 2's mouse never appears on Display 2 even when switching apps.
+> - **Independent Audio Routing:** User 1 headphones (direct + optional talkback), System 2 Studio Monitor (System 1 capture **only**, duplicate-output deduplicated), Talkback playback output, and Hot Record audio input each have their own device selector and live controls.
+> - **Dual Recording Modes:**
+>   - **Hot Recording (`● Hot` / `F10`)** taps **raw System 1 video** (before overlays/zoom) and **capture-only audio** (never includes the operator talkback mic, works even when passthrough is off or muted) into `./recordings/rec_*.mp4` + `.txt`.
+>   - **Full Background Recording (`● Full`)** records the **full composited scene** (video + overlays + System 1 audio + live talkback mic) at 30 fps into `./recordings/full_*.mp4` with optional **Auto-start on launch**. Both modes run independently and simultaneously.
+> - **Talkback** is strictly one-way (`Operator Mic → User 1 Headphones / Selected Output`) with zero audio returned into the operator mic.
 
 ---
 
-## 🎙 Hot Recording & Offline Whisper Large
+## 🎙 Recording & Offline Whisper Large
 
-Press **`F10`** (or click **`● Rec`** in the top bar) to start/stop recording the raw System 1 feed into `./recordings/`:
+`studio-rs` provides **two independent recording modes** that can run simultaneously:
 
-1. **Simultaneous outputs:**
+- **`● Full` (Full background record — amber pill):** Records the composited program output (video + overlays + System 1 audio + live Talkback mic with soft-clipped ducking) into `./recordings/full_YYYYMMDD_HHMMSS.mp4` (`30 fps / 8 Mbps H.264 + AAC 48 kHz`). Supports **Auto-start on launch**.
+- **`● Hot` / `F10` (Hot record raw — red pill):** Records raw System 1 feed (pre-overlays, pre-zoom, capture-only audio without Talkback) into `./recordings/rec_YYYYMMDD_HHMMSS.mp4` + 16 kHz `.wav` and auto-transcribes offline via Whisper:
+
+1. **Simultaneous Hot Record outputs:**
    - `rec_YYYYMMDD_HHMMSS.mp4` — Hardware-accelerated Windows Media Foundation (`IMFSinkWriter`) H.264 `8 Mbps / 60 fps` + AAC `48 kHz` stereo (gracefully falls back to WAV-only if MF H.264 encoding is unavailable).
    - `rec_YYYYMMDD_HHMMSS.wav` — 16 kHz mono 16-bit PCM WAV fed directly to local Whisper (automatically cleaned up once `.mp4` and `.txt` both succeed).
    - `rec_YYYYMMDD_HHMMSS.txt` — UTF-8 transcription saved alongside the recording.
@@ -147,9 +160,10 @@ Download `studio-rs-windows-x64.zip` from the **[Latest Release](https://github.
 ### 2. System 2 (`studio-node.exe`)
 1. Run `studio-node.exe`. On first launch it generates `config.json` with a random token and port `9420`.
 2. Pick your capture card under **Video input** (or **`Test Pattern (1080p60)`** to test without hardware).
-3. Configure **Audio mixer** and optional **Talkback (Mic → User 1)**.
-4. Select your extended display under **Display 2 projector** and click **Open clean projector**.
-5. (Optional) Under **Hot record & Whisper**, download **CUDA** (or **CPU**) runtime and a model, then press **`F10`** or **`● Rec`**.
+3. Configure **Audio mixer** (System 1 input, User 1 direct headphones, and optional independent System 2 Studio Monitor) and **Talkback (Mic → User 1)** playback output.
+4. Select your extended display under **Display 2 projector**, optionally enable **Hide S2 cursor on Display 2**, and click **Open clean projector**.
+5. (Optional) Under **Recording & Whisper**, start **Full background record** (`● Full`, or enable **Auto-start on launch**), or download **CUDA** / **CPU** runtime + model and press **`F10`** / **`● Hot`**.
+6. (Optional) Click **`Shot`** for a clean pre-overlay screenshot (saved to `screenshots/` and copied to clipboard), or open **`Settings`** to customize `recordings/`, `screenshots/`, and `whisper/` folders and check for in-app updates (with changelog & 1-click restart).
 
 Optional CLI flags:
 ```powershell
@@ -159,7 +173,7 @@ Optional CLI flags:
 ### 3. System 3 (`operator-desk.exe`)
 1. Run `operator-desk.exe`.
 2. Enter `<System-2-IP>:9420` and the **Token** shown in `studio-node.exe`'s top bar, then click **Connect**.
-3. Control overlays, live window sharing, talkback, Display 2 projector, Hot Recording, and view/copy Whisper transcripts remotely.
+3. Control overlays, live window sharing, per-section audio routing, talkback, Display 2 projector & cursor shield, both recording modes, clean screenshots, remote storage paths & updates, and view/copy Whisper transcripts remotely.
 
 > **Firewall note:** Allow `studio-node.exe` on Private/LAN networks in Windows Defender Firewall for TCP port `9420`.
 
@@ -184,10 +198,10 @@ Output binaries:
 
 | Document | Description |
 | --- | --- |
-| **[`docs/README.fa.md`](docs/README.fa.md)** | راهنمای کامل فارسی (نصب، تنظیم صدا، تاک‌بک، ضبط و ویسپر آفلاین، رفع خطا) |
+| **[`docs/README.fa.md`](docs/README.fa.md)** | راهنمای کامل فارسی (نصب، روتینگ صدا، تاک‌بک، دو حالت ضبط و ویسپر آفلاین، محافظ موس) |
 | **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** | Crate map, GPU compositor pipeline, lock-free audio mixer, MF recorder, and LAN protocol |
 | **[`docs/WHISPER.md`](docs/WHISPER.md)** | Whisper model catalog, repo mirror & fallback downloads, CUDA→CPU fallback, offline setup |
-| **[`CHANGELOG.md`](CHANGELOG.md)** | Version history from `v0.1.0` to `v0.4.0` |
+| **[`CHANGELOG.md`](CHANGELOG.md)** | Version history from `v0.1.0` to `v0.5.0` |
 
 ---
 

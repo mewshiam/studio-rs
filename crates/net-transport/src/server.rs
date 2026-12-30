@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use protocol::{read_frame, write_frame, ClientMessage, NodeStateSnapshot, ServerMessage};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 
 pub struct ServerHandle {
     pub incoming_rx: mpsc::Receiver<ClientMessage>,
     state_tx: watch::Sender<NodeStateSnapshot>,
     preview_tx: watch::Sender<Option<ServerMessage>>,
+    event_tx: broadcast::Sender<ServerMessage>,
     connected_count: Arc<AtomicUsize>,
     _runtime: tokio::runtime::Runtime,
 }
@@ -26,8 +27,10 @@ impl ServerHandle {
         let (incoming_tx, incoming_rx) = mpsc::channel::<ClientMessage>(128);
         let (state_tx, state_rx) = watch::channel(initial_state);
         let (preview_tx, preview_rx) = watch::channel::<Option<ServerMessage>>(None);
+        let (event_tx, _) = broadcast::channel::<ServerMessage>(16);
         let connected_count = Arc::new(AtomicUsize::new(0));
         let count_c = Arc::clone(&connected_count);
+        let event_tx_c = event_tx.clone();
 
         let bind_addr = format!("0.0.0.0:{port}");
         runtime.spawn(async move {
@@ -50,9 +53,10 @@ impl ServerHandle {
                         let tx = incoming_tx.clone();
                         let s_rx = state_rx.clone();
                         let p_rx = preview_rx.clone();
+                        let e_rx = event_tx_c.subscribe();
                         let cc = Arc::clone(&count_c);
                         tokio::spawn(async move {
-                            handle_client(stream, addr, tok, tx, s_rx, p_rx, cc).await;
+                            handle_client(stream, addr, tok, tx, s_rx, p_rx, e_rx, cc).await;
                         });
                     }
                     Err(e) => {
@@ -66,6 +70,7 @@ impl ServerHandle {
             incoming_rx,
             state_tx,
             preview_tx,
+            event_tx,
             connected_count,
             _runtime: runtime,
         })
@@ -84,11 +89,16 @@ impl ServerHandle {
         }));
     }
 
+    pub fn broadcast_event(&self, msg: ServerMessage) {
+        let _ = self.event_tx.send(msg);
+    }
+
     pub fn connected_operators(&self) -> usize {
         self.connected_count.load(Ordering::Relaxed)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     stream: TcpStream,
     addr: SocketAddr,
@@ -96,6 +106,7 @@ async fn handle_client(
     incoming_tx: mpsc::Sender<ClientMessage>,
     mut state_rx: watch::Receiver<NodeStateSnapshot>,
     mut preview_rx: watch::Receiver<Option<ServerMessage>>,
+    mut event_rx: broadcast::Receiver<ServerMessage>,
     connected_count: Arc<AtomicUsize>,
 ) {
     let (mut reader, mut writer) = stream.into_split();
@@ -167,6 +178,17 @@ async fn handle_client(
                         if write_frame(&mut writer, &msg).await.is_err() {
                             break;
                         }
+                    }
+                }
+                evt = event_rx.recv() => {
+                    match evt {
+                        Ok(msg) => {
+                            if write_frame(&mut writer, &msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
                 Some(ts) = pong_rx.recv() => {

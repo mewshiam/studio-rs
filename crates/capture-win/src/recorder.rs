@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
-use crate::audio::{AudioEngine, RecordedAudioChunk, ResamplerState};
+use crate::audio::{soft_clip, AudioEngine, RecordedAudioChunk, ResamplerState};
 use crate::video::{PixelFormat, VideoCaptureHandle, VideoFrame};
 
 const RECORDINGS_DIR: &str = "recordings";
@@ -22,6 +23,70 @@ pub struct CompletedRecording {
     pub wav_path: PathBuf,
     pub duration_secs: f32,
     pub mp4_error: Option<String>,
+}
+
+/// Fast fixed-point RGBA8/BGRA8 to BT.709 limited-range NV12 converter, rounding odd dimensions down to even.
+pub fn pixels_to_nv12(pixels: &[u8], width: u32, height: u32, is_bgra: bool) -> (u32, u32, Vec<u8>) {
+    let w = (width & !1) as usize;
+    let h = (height & !1) as usize;
+    let src_w = width as usize;
+    if w == 0 || h == 0 || pixels.len() < src_w * (height as usize) * 4 {
+        return (0, 0, Vec::new());
+    }
+    let y_len = w * h;
+    let uv_len = y_len / 2;
+    let mut out = vec![0u8; y_len + uv_len];
+
+    let (r_off, b_off) = if is_bgra { (2usize, 0usize) } else { (0usize, 2usize) };
+
+    for y in 0..h {
+        let src_row = y * src_w * 4;
+        let dst_row = y * w;
+        for x in 0..w {
+            let p = src_row + x * 4;
+            let r = pixels[p + r_off] as i32;
+            let g = pixels[p + 1] as i32;
+            let b = pixels[p + b_off] as i32;
+            let luma = 16 + ((47 * r + 157 * g + 16 * b + 128) >> 8);
+            out[dst_row + x] = luma.clamp(16, 235) as u8;
+        }
+    }
+
+    for y in (0..h).step_by(2) {
+        let row0 = y * src_w * 4;
+        let row1 = (y + 1) * src_w * 4;
+        let uv_row = y_len + (y / 2) * w;
+        for x in (0..w).step_by(2) {
+            let p00 = row0 + x * 4;
+            let p01 = row0 + (x + 1) * 4;
+            let p10 = row1 + x * 4;
+            let p11 = row1 + (x + 1) * 4;
+            let r = (pixels[p00 + r_off] as i32
+                + pixels[p01 + r_off] as i32
+                + pixels[p10 + r_off] as i32
+                + pixels[p11 + r_off] as i32
+                + 2)
+                >> 2;
+            let g = (pixels[p00 + 1] as i32
+                + pixels[p01 + 1] as i32
+                + pixels[p10 + 1] as i32
+                + pixels[p11 + 1] as i32
+                + 2)
+                >> 2;
+            let b = (pixels[p00 + b_off] as i32
+                + pixels[p01 + b_off] as i32
+                + pixels[p10 + b_off] as i32
+                + pixels[p11 + b_off] as i32
+                + 2)
+                >> 2;
+            let cb = 128 + ((-26 * r - 86 * g + 112 * b + 128) >> 8);
+            let cr = 128 + ((112 * r - 102 * g - 10 * b + 128) >> 8);
+            out[uv_row + x] = cb.clamp(16, 240) as u8;
+            out[uv_row + x + 1] = cr.clamp(16, 240) as u8;
+        }
+    }
+
+    (w as u32, h as u32, out)
 }
 
 /// Converts RGBA8 pixels to BT.709 limited-range NV12, rounding odd dimensions down to even.
@@ -222,6 +287,7 @@ impl HotRecorder {
         &mut self,
         video: &VideoCaptureHandle,
         audio: &AudioEngine,
+        recordings_dir: &Path,
     ) -> anyhow::Result<PathBuf> {
         if self.recording {
             return Err(anyhow::anyhow!("recording already active"));
@@ -232,10 +298,15 @@ impl HotRecorder {
         }
         self.completed_rx = None;
 
-        std::fs::create_dir_all(RECORDINGS_DIR)?;
+        let dir = if recordings_dir.as_os_str().is_empty() {
+            Path::new(RECORDINGS_DIR)
+        } else {
+            recordings_dir
+        };
+        std::fs::create_dir_all(dir)?;
         let stem = format_local_timestamp_stem();
-        let mp4_path = PathBuf::from(RECORDINGS_DIR).join(format!("rec_{stem}.mp4"));
-        let wav_path = PathBuf::from(RECORDINGS_DIR).join(format!("rec_{stem}.wav"));
+        let mp4_path = dir.join(format!("rec_{stem}.mp4"));
+        let wav_path = dir.join(format!("rec_{stem}.wav"));
 
         let (vid_tx, vid_rx) = mpsc::sync_channel::<VideoFrame>(8);
         let (aud_tx, aud_rx) = mpsc::sync_channel::<RecordedAudioChunk>(64);
@@ -312,12 +383,31 @@ impl Drop for HotRecorder {
     }
 }
 
-fn format_local_timestamp_stem() -> String {
+pub(crate) fn format_local_timestamp_stem() -> String {
     #[cfg(windows)]
     unsafe {
         let st = windows::Win32::System::SystemInformation::GetLocalTime();
         format!(
             "{:04}{:02}{:02}_{:02}{:02}{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{secs}")
+    }
+}
+
+pub(crate) fn format_local_timestamp_display() -> String {
+    #[cfg(windows)]
+    unsafe {
+        let st = windows::Win32::System::SystemInformation::GetLocalTime();
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
         )
     }
@@ -345,7 +435,13 @@ struct MfMp4Writer {
 
 #[cfg(windows)]
 impl MfMp4Writer {
-    fn create(path: &Path, width: u32, height: u32) -> anyhow::Result<Self> {
+    fn create(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+    ) -> anyhow::Result<Self> {
         use windows::core::PCWSTR;
         use windows::Win32::Media::MediaFoundation::{
             IMFByteStream, IMFAttributes, MFAudioFormat_AAC, MFAudioFormat_PCM,
@@ -382,14 +478,14 @@ impl MfMp4Writer {
                 &attrs,
             )?;
 
-            // Video output: H.264 8 Mbps 60fps
+            // Video output: H.264
             let v_out = MFCreateMediaType()?;
             v_out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             v_out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-            v_out.SetUINT32(&MF_MT_AVG_BITRATE, 8_000_000)?;
+            v_out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             v_out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             v_out.SetUINT64(&MF_MT_FRAME_SIZE, ((even_w as u64) << 32) | (even_h as u64))?;
-            v_out.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1)?;
+            v_out.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1)?;
             v_out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             let video_stream = writer.AddStream(&v_out)?;
 
@@ -399,7 +495,7 @@ impl MfMp4Writer {
             v_in.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
             v_in.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             v_in.SetUINT64(&MF_MT_FRAME_SIZE, ((even_w as u64) << 32) | (even_h as u64))?;
-            v_in.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1)?;
+            v_in.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1)?;
             v_in.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
             writer.SetInputMediaType(video_stream, &v_in, None)?;
 
@@ -478,8 +574,6 @@ impl MfMp4Writer {
     }
 
     fn write_audio_chunk(&mut self, chunk: &RecordedAudioChunk) -> anyhow::Result<()> {
-        use windows::Win32::Media::MediaFoundation::{MFCreateMemoryBuffer, MFCreateSample};
-
         let in_rate = chunk.sample_rate.max(1);
         let need_new = match self.audio_resampler {
             Some((r, _)) => r != in_rate,
@@ -490,19 +584,29 @@ impl MfMp4Writer {
         }
         let (_, ref mut resampler) = self.audio_resampler.as_mut().unwrap();
 
-        let mut pcm = Vec::with_capacity(chunk.stereo_f32.len() * 2 + 64);
-        let mut frames_emitted: u64 = 0;
+        let mut stereo = Vec::with_capacity(chunk.stereo_f32.len() + 32);
         for pair in chunk.stereo_f32.chunks_exact(2) {
             resampler.push_frame(pair[0], pair[1], |ol, or| {
-                let l = (ol.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                let r = (or.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                pcm.extend_from_slice(&l.to_le_bytes());
-                pcm.extend_from_slice(&r.to_le_bytes());
-                frames_emitted += 1;
+                stereo.push(ol);
+                stereo.push(or);
             });
         }
-        if frames_emitted == 0 || pcm.is_empty() {
+        self.write_stereo_48k(&stereo)
+    }
+
+    fn write_stereo_48k(&mut self, stereo: &[f32]) -> anyhow::Result<()> {
+        use windows::Win32::Media::MediaFoundation::{MFCreateMemoryBuffer, MFCreateSample};
+
+        let frames_emitted = (stereo.len() / 2) as u64;
+        if frames_emitted == 0 {
             return Ok(());
+        }
+        let mut pcm = Vec::with_capacity(stereo.len() * 2);
+        for pair in stereo.chunks_exact(2) {
+            let l = (pair[0].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            let r = (pair[1].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            pcm.extend_from_slice(&l.to_le_bytes());
+            pcm.extend_from_slice(&r.to_le_bytes());
         }
 
         let ts_100ns = (self.total_audio_frames as i128 * 10_000_000 / MP4_AUDIO_RATE as i128) as i64;
@@ -632,7 +736,7 @@ fn run_recorder_worker(
                     };
                     if w >= 16 && h >= 16 && !nv12.is_empty() {
                         if mp4.is_none() {
-                            match MfMp4Writer::create(&mp4_path, w, h) {
+                            match MfMp4Writer::create(&mp4_path, w, h, 60, 8_000_000) {
                                 Ok(mut writer) => {
                                     for c in pending_audio.drain(..) {
                                         if let Err(e) = writer.write_audio_chunk(&c) {
@@ -735,9 +839,484 @@ fn run_recorder_worker(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CompositedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub is_bgra: bool,
+    pub pixels: Vec<u8>,
+    pub captured_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletedFullRecording {
+    pub mp4_path: Option<PathBuf>,
+    pub duration_secs: f32,
+    pub error: Option<String>,
+}
+
+/// Independent full-scene background recorder (composited video + overlays + System 1 & live talkback audio).
+/// Runs completely independently of `HotRecorder` so both can record simultaneously.
+pub struct FullRecorder {
+    recording: bool,
+    started_at: Option<Instant>,
+    stop_flag: Arc<AtomicBool>,
+    vid_tx: Option<mpsc::SyncSender<CompositedFrame>>,
+    worker: Option<JoinHandle<()>>,
+    completed_rx: Option<mpsc::Receiver<CompletedFullRecording>>,
+    status_text: String,
+    last_path: Option<String>,
+}
+
+impl Default for FullRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FullRecorder {
+    pub fn new() -> Self {
+        Self {
+            recording: false,
+            started_at: None,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            vid_tx: None,
+            worker: None,
+            completed_rx: None,
+            status_text: String::new(),
+            last_path: None,
+        }
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording
+    }
+
+    pub fn elapsed_secs(&self) -> f32 {
+        if self.recording {
+            self.started_at
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn status_text(&self) -> String {
+        self.status_text.clone()
+    }
+
+    pub fn last_path(&self) -> Option<String> {
+        self.last_path.clone()
+    }
+
+    pub fn start(
+        &mut self,
+        audio: &AudioEngine,
+        recordings_dir: &Path,
+    ) -> anyhow::Result<PathBuf> {
+        if self.recording {
+            return Err(anyhow::anyhow!("full recording already active"));
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        self.completed_rx = None;
+
+        let dir = if recordings_dir.as_os_str().is_empty() {
+            Path::new(RECORDINGS_DIR)
+        } else {
+            recordings_dir
+        };
+        std::fs::create_dir_all(dir)?;
+        let stem = format_local_timestamp_stem();
+        let mp4_path = dir.join(format!("full_{stem}.mp4"));
+
+        let (vid_tx, vid_rx) = mpsc::sync_channel::<CompositedFrame>(4);
+        let (main_aud_tx, main_aud_rx) = mpsc::sync_channel::<RecordedAudioChunk>(64);
+        let (tb_aud_tx, tb_aud_rx) = mpsc::sync_channel::<RecordedAudioChunk>(64);
+        let (done_tx, done_rx) = mpsc::channel::<CompletedFullRecording>();
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop_flag);
+        let started_at = Instant::now();
+        let mp4_c = mp4_path.clone();
+
+        let worker = std::thread::Builder::new()
+            .name("full-recorder".into())
+            .spawn(move || {
+                let completed = run_full_recorder_worker(
+                    mp4_c,
+                    started_at,
+                    stop_c,
+                    vid_rx,
+                    main_aud_rx,
+                    tb_aud_rx,
+                );
+                let _ = done_tx.send(completed);
+            })?;
+
+        audio.set_full_recorder_sinks(Some(main_aud_tx), Some(tb_aud_tx));
+
+        self.recording = true;
+        self.started_at = Some(started_at);
+        self.stop_flag = stop_flag;
+        self.vid_tx = Some(vid_tx);
+        self.worker = Some(worker);
+        self.completed_rx = Some(done_rx);
+        self.status_text = format!("Recording → {}", mp4_path.display());
+
+        info!("Full background recording started -> {}", mp4_path.display());
+        Ok(mp4_path)
+    }
+
+    pub fn push_frame(&self, frame: CompositedFrame) {
+        if let Some(ref tx) = self.vid_tx {
+            let _ = tx.try_send(frame);
+        }
+    }
+
+    pub fn stop_async(&mut self, audio: &AudioEngine) {
+        if !self.recording {
+            return;
+        }
+        audio.set_full_recorder_sinks(None, None);
+        self.vid_tx = None;
+        self.stop_flag.store(true, Ordering::Release);
+        self.recording = false;
+        self.started_at = None;
+        self.status_text = "Finalizing full recording…".to_string();
+        info!("Full background recording stopping (finalizing in background)");
+    }
+
+    pub fn try_take_completed(&mut self) -> Option<CompletedFullRecording> {
+        let res = match self.completed_rx.as_ref() {
+            Some(rx) => match rx.try_recv() {
+                Ok(c) => Some(c),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.completed_rx = None;
+                    None
+                }
+            },
+            None => None,
+        };
+        if let Some(ref rec) = res {
+            self.completed_rx = None;
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+            if let Some(ref p) = rec.mp4_path {
+                let path_s = p.display().to_string();
+                self.status_text = format!("Saved {path_s} ({:.1}s)", rec.duration_secs);
+                self.last_path = Some(path_s);
+            } else if let Some(ref err) = rec.error {
+                self.status_text = err.clone();
+            }
+        }
+        res
+    }
+}
+
+impl Drop for FullRecorder {
+    fn drop(&mut self) {
+        self.vid_tx = None;
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_full_recorder_worker(
+    mp4_path: PathBuf,
+    started_at: Instant,
+    stop_flag: Arc<AtomicBool>,
+    vid_rx: mpsc::Receiver<CompositedFrame>,
+    main_aud_rx: mpsc::Receiver<RecordedAudioChunk>,
+    tb_aud_rx: mpsc::Receiver<RecordedAudioChunk>,
+) -> CompletedFullRecording {
+    #[cfg(windows)]
+    struct MfGuard;
+    #[cfg(windows)]
+    impl MfGuard {
+        fn init() -> Self {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+                let _ = windows::Win32::Media::MediaFoundation::MFStartup(
+                    windows::Win32::Media::MediaFoundation::MF_API_VERSION,
+                    0,
+                );
+            }
+            Self
+        }
+    }
+    #[cfg(windows)]
+    impl Drop for MfGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::Media::MediaFoundation::MFShutdown();
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+    #[cfg(windows)]
+    let _mf_guard = MfGuard::init();
+
+    #[cfg(windows)]
+    let mut mp4: Option<MfMp4Writer> = None;
+    let mut error: Option<String> = None;
+    let mut mp4_disabled = false;
+    let mut pending_audio: Vec<RecordedAudioChunk> = Vec::new();
+    let mut frames_written: u64 = 0;
+
+    let mut main_resampler: Option<(u32, ResamplerState)> = None;
+    let mut tb_resampler: Option<(u32, ResamplerState)> = None;
+    let mut tb_queue: VecDeque<f32> = VecDeque::with_capacity(4096);
+    let mut last_main_audio_at = Instant::now();
+    let mut mixed_buf: Vec<f32> = Vec::with_capacity(2048);
+
+    const MAX_TB_QUEUE: usize = 9600;
+
+    loop {
+        let mut did_work = false;
+
+        // 1. Buffer live talkback mic audio resampled to 48kHz stereo
+        while let Ok(chunk) = tb_aud_rx.try_recv() {
+            did_work = true;
+            let in_rate = chunk.sample_rate.max(1);
+            if !matches!(tb_resampler, Some((r, _)) if r == in_rate) {
+                tb_resampler = Some((in_rate, ResamplerState::new(in_rate, MP4_AUDIO_RATE)));
+            }
+            let (_, ref mut res) = tb_resampler.as_mut().unwrap();
+            for pair in chunk.stereo_f32.chunks_exact(2) {
+                res.push_frame(pair[0], pair[1], |ol, or| {
+                    tb_queue.push_back(ol);
+                    tb_queue.push_back(or);
+                });
+            }
+            while tb_queue.len() > MAX_TB_QUEUE {
+                let _ = tb_queue.pop_front();
+                let _ = tb_queue.pop_front();
+            }
+        }
+
+        // 2. Drain main System 1 audio, mixing any live talkback samples (gentle ducking at 0.7)
+        while let Ok(chunk) = main_aud_rx.try_recv() {
+            did_work = true;
+            last_main_audio_at = Instant::now();
+            let in_rate = chunk.sample_rate.max(1);
+            if !matches!(main_resampler, Some((r, _)) if r == in_rate) {
+                main_resampler = Some((in_rate, ResamplerState::new(in_rate, MP4_AUDIO_RATE)));
+            }
+            let (_, ref mut res) = main_resampler.as_mut().unwrap();
+            mixed_buf.clear();
+            for pair in chunk.stereo_f32.chunks_exact(2) {
+                res.push_frame(pair[0], pair[1], |ml, mr| {
+                    if let (Some(tl), Some(tr)) = (tb_queue.pop_front(), tb_queue.pop_front()) {
+                        mixed_buf.push(soft_clip(ml * 0.7 + tl));
+                        mixed_buf.push(soft_clip(mr * 0.7 + tr));
+                    } else {
+                        mixed_buf.push(soft_clip(ml));
+                        mixed_buf.push(soft_clip(mr));
+                    }
+                });
+            }
+            if !mixed_buf.is_empty() {
+                #[cfg(windows)]
+                {
+                    if let Some(ref mut m) = mp4 {
+                        if let Err(e) = m.write_stereo_48k(&mixed_buf) {
+                            warn!("Full MP4 audio write error: {e:#}");
+                            error = Some(format!("Full MP4 audio write failed: {e}"));
+                            mp4 = None;
+                            mp4_disabled = true;
+                        }
+                    } else if !mp4_disabled && pending_audio.len() < 128 {
+                        pending_audio.push(RecordedAudioChunk {
+                            sample_rate: MP4_AUDIO_RATE,
+                            stereo_f32: mixed_buf.clone(),
+                        });
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (&mut pending_audio, mp4_disabled);
+                }
+            }
+        }
+
+        // 3. If no main audio arrived for >50ms while talkback is live, flush talkback directly
+        if last_main_audio_at.elapsed() > Duration::from_millis(50) && tb_queue.len() >= 2 {
+            did_work = true;
+            mixed_buf.clear();
+            while let (Some(tl), Some(tr)) = (tb_queue.pop_front(), tb_queue.pop_front()) {
+                mixed_buf.push(soft_clip(tl));
+                mixed_buf.push(soft_clip(tr));
+            }
+            if !mixed_buf.is_empty() {
+                #[cfg(windows)]
+                {
+                    if let Some(ref mut m) = mp4 {
+                        if let Err(e) = m.write_stereo_48k(&mixed_buf) {
+                            warn!("Full MP4 talkback audio write error: {e:#}");
+                            error = Some(format!("Full MP4 audio write failed: {e}"));
+                            mp4 = None;
+                            mp4_disabled = true;
+                        }
+                    } else if !mp4_disabled && pending_audio.len() < 128 {
+                        pending_audio.push(RecordedAudioChunk {
+                            sample_rate: MP4_AUDIO_RATE,
+                            stereo_f32: mixed_buf.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Drain composited video frames
+        while let Ok(frame) = vid_rx.try_recv() {
+            did_work = true;
+            #[cfg(windows)]
+            {
+                if !mp4_disabled {
+                    let (w, h, nv12) =
+                        pixels_to_nv12(&frame.pixels, frame.width, frame.height, frame.is_bgra);
+                    if w >= 16 && h >= 16 && !nv12.is_empty() {
+                        if mp4.is_none() {
+                            match MfMp4Writer::create(&mp4_path, w, h, 30, 8_000_000) {
+                                Ok(mut writer) => {
+                                    for c in pending_audio.drain(..) {
+                                        if let Err(e) = writer.write_stereo_48k(&c.stereo_f32) {
+                                            warn!("Full MP4 buffered audio write error: {e:#}");
+                                        }
+                                    }
+                                    mp4 = Some(writer);
+                                }
+                                Err(e) => {
+                                    let msg = format!("Full MP4 encoder unavailable: {e}");
+                                    warn!("{msg}");
+                                    error = Some(msg);
+                                    mp4_disabled = true;
+                                    pending_audio.clear();
+                                }
+                            }
+                        }
+                        if let Some(ref mut writer) = mp4 {
+                            let ts_100ns = (frame
+                                .captured_at
+                                .saturating_duration_since(started_at)
+                                .as_nanos()
+                                / 100) as i64;
+                            if let Err(e) = writer.write_video_nv12(&nv12, ts_100ns) {
+                                warn!("Full MP4 video write error: {e:#}");
+                                error = Some(format!("Full MP4 video write failed: {e}"));
+                                mp4 = None;
+                                mp4_disabled = true;
+                            } else {
+                                frames_written += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = frame;
+                frames_written += 1;
+            }
+        }
+
+        if stop_flag.load(Ordering::Acquire) && !did_work {
+            break;
+        }
+        if !did_work {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    let duration_secs = started_at.elapsed().as_secs_f32();
+    #[cfg(windows)]
+    let saved_mp4 = if let Some(writer) = mp4 {
+        match writer.finalize() {
+            Ok(()) if frames_written > 0 => Some(mp4_path),
+            Ok(()) => {
+                let _ = std::fs::remove_file(&mp4_path);
+                error = Some("No composited frames received during full recording".into());
+                None
+            }
+            Err(e) => {
+                let msg = format!("Full MP4 finalize failed: {e}");
+                warn!("{msg}");
+                error = Some(msg);
+                None
+            }
+        }
+    } else {
+        let _ = std::fs::remove_file(&mp4_path);
+        if error.is_none() && frames_written == 0 {
+            error = Some("No composited frames received".into());
+        }
+        None
+    };
+
+    #[cfg(not(windows))]
+    let saved_mp4 = {
+        let _ = mp4_path;
+        let _ = frames_written;
+        None
+    };
+
+    info!("Full background recording finished ({duration_secs:.1}s): mp4={saved_mp4:?}");
+
+    CompletedFullRecording {
+        mp4_path: saved_mp4,
+        duration_secs,
+        error,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixels_to_nv12_bt709_and_channel_order() {
+        // Pure white (RGBA & BGRA)
+        let white = vec![255u8; 4 * 4 * 4];
+        let (w, h, nv12_w) = pixels_to_nv12(&white, 4, 4, false);
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(nv12_w[0], 235);
+        assert_eq!(nv12_w[16], 128);
+        assert_eq!(nv12_w[17], 128);
+
+        // Pure black
+        let black = vec![0u8; 4 * 4 * 4];
+        let (_, _, nv12_k) = pixels_to_nv12(&black, 4, 4, true);
+        assert_eq!(nv12_k[0], 16);
+        assert_eq!(nv12_k[16], 128);
+        assert_eq!(nv12_k[17], 128);
+
+        // Pure red in RGBA ([255,0,0,255]) vs BGRA ([0,0,255,255]) must match identically
+        let mut red_rgba = Vec::with_capacity(4 * 4 * 4);
+        let mut red_bgra = Vec::with_capacity(4 * 4 * 4);
+        let mut blue_rgba = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            red_rgba.extend_from_slice(&[255, 0, 0, 255]);
+            red_bgra.extend_from_slice(&[0, 0, 255, 255]);
+            blue_rgba.extend_from_slice(&[0, 0, 255, 255]);
+        }
+        let (_, _, rr) = pixels_to_nv12(&red_rgba, 4, 4, false);
+        let (_, _, rb) = pixels_to_nv12(&red_bgra, 4, 4, true);
+        let (_, _, br) = pixels_to_nv12(&blue_rgba, 4, 4, false);
+        assert_eq!(rr, rb);
+        // Red: high Cr (~240), low Cb (~102); Blue: high Cb (~240), low Cr (~118)
+        assert!(rr[17] >= 235 && rr[16] < 120);
+        assert!(br[16] >= 235 && br[17] < 128);
+    }
 
     #[test]
     fn rgba8_to_nv12_dimensions_and_bt709_sanity() {
