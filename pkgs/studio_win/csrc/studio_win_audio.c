@@ -11,6 +11,14 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
 
+// Windows SDK mmdeviceapi.h / audioclient.h declare these EXTERN_C without
+// providing definitions in uuid.lib for pure C builds.
+static const GUID SW_CLSID_MMDeviceEnumerator = { 0xbcde0395u, 0xe52fu, 0x467cu, { 0x8eu, 0x3du, 0xc4u, 0x57u, 0x92u, 0x91u, 0x69u, 0x2eu } };
+static const GUID SW_IID_IMMDeviceEnumerator  = { 0xa95664d2u, 0x9614u, 0x4f35u, { 0xa7u, 0x46u, 0xdeu, 0x8du, 0xb6u, 0x36u, 0x17u, 0xe6u } };
+static const GUID SW_IID_IAudioClient         = { 0x1cb9ad4cu, 0xdbfau, 0x4c32u, { 0xb1u, 0x78u, 0xc2u, 0xf5u, 0x68u, 0xa7u, 0x03u, 0xb2u } };
+static const GUID SW_IID_IAudioCaptureClient  = { 0xc8adbd64u, 0xe71eu, 0x48a0u, { 0xa4u, 0xdeu, 0x18u, 0x5cu, 0x39u, 0x5cu, 0xd3u, 0x17u } };
+static const GUID SW_IID_IAudioRenderClient   = { 0xf294acfcu, 0x3146u, 0x4483u, { 0xa7u, 0xbfu, 0xadu, 0xdcu, 0xa7u, 0xc2u, 0x60u, 0xe2u } };
+
 #define AUDIO_RATE 48000u
 #define RB_FRAMES  16384u // stereo ring buffer capacity in frames (~340ms @ 48 kHz)
 
@@ -145,7 +153,7 @@ static size_t list_wasapi_json(EDataFlow flow, uint8_t *out, size_t cap) {
 
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     IMMDeviceEnumerator *en = NULL;
-    if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) && en) {
+    if (SUCCEEDED(CoCreateInstance(&SW_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &SW_IID_IMMDeviceEnumerator, (void **)&en)) && en) {
         char def_name[256] = {0};
         IMMDevice *def_dev = NULL;
         if (SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, flow, eConsole, &def_dev)) && def_dev) {
@@ -314,7 +322,7 @@ static DWORD WINAPI cap_thread_proc(LPVOID lp) {
 
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     IMMDeviceEnumerator *en = NULL;
-    if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) || !en) {
+    if (FAILED(CoCreateInstance(&SW_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &SW_IID_IMMDeviceEnumerator, (void **)&en)) || !en) {
         return 0;
     }
     IMMDevice *dev = find_wasapi_device(en, eCapture, dev_name);
@@ -322,7 +330,7 @@ static DWORD WINAPI cap_thread_proc(LPVOID lp) {
     if (!dev) return 0;
 
     IAudioClient *ac = NULL;
-    HRESULT hr = IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac);
+    HRESULT hr = IMMDevice_Activate(dev, &SW_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac);
     IMMDevice_Release(dev);
     if (FAILED(hr) || !ac) return 0;
 
@@ -337,7 +345,7 @@ static DWORD WINAPI cap_thread_proc(LPVOID lp) {
         return 0;
     }
     IAudioCaptureClient *cc = NULL;
-    if (FAILED(IAudioClient_GetService(ac, &IID_IAudioCaptureClient, (void **)&cc)) || !cc) {
+    if (FAILED(IAudioClient_GetService(ac, &SW_IID_IAudioCaptureClient, (void **)&cc)) || !cc) {
         CoTaskMemFree(wf);
         IAudioClient_Release(ac);
         return 0;
@@ -451,7 +459,7 @@ static DWORD WINAPI ren_thread_proc(LPVOID lp) {
 
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     IMMDeviceEnumerator *en = NULL;
-    if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) || !en) {
+    if (FAILED(CoCreateInstance(&SW_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &SW_IID_IMMDeviceEnumerator, (void **)&en)) || !en) {
         return 0;
     }
     IMMDevice *dev = find_wasapi_device(en, eRender, dev_name);
@@ -459,7 +467,7 @@ static DWORD WINAPI ren_thread_proc(LPVOID lp) {
     if (!dev) return 0;
 
     IAudioClient *ac = NULL;
-    HRESULT hr = IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac);
+    HRESULT hr = IMMDevice_Activate(dev, &SW_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac);
     IMMDevice_Release(dev);
     if (FAILED(hr) || !ac) return 0;
 
@@ -476,7 +484,7 @@ static DWORD WINAPI ren_thread_proc(LPVOID lp) {
     UINT32 buf_frames = 0;
     IAudioClient_GetBufferSize(ac, &buf_frames);
     IAudioRenderClient *rc = NULL;
-    if (FAILED(IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void **)&rc)) || !rc) {
+    if (FAILED(IAudioClient_GetService(ac, &SW_IID_IAudioRenderClient, (void **)&rc)) || !rc) {
         CoTaskMemFree(wf);
         IAudioClient_Release(ac);
         return 0;
@@ -629,7 +637,7 @@ static DWORD WINAPI audio_supervisor_proc(LPVOID param) {
             if (u1_o[0] == '\0' || mon_o[0] == '\0' || tb_o[0] == '\0') {
                 CoInitializeEx(NULL, COINIT_MULTITHREADED);
                 IMMDeviceEnumerator *en = NULL;
-                if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) && en) {
+                if (SUCCEEDED(CoCreateInstance(&SW_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &SW_IID_IMMDeviceEnumerator, (void **)&en)) && en) {
                     IMMDevice *dd = NULL;
                     if (SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dd)) && dd) {
                         IPropertyStore *ps = NULL;
