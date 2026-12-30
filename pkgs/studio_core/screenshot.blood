@@ -1,0 +1,136 @@
+// Clean pre-overlay screenshot PNG encoding, unique filename generation, and history scanning.
+namespace studio_core
+
+pub const DEFAULT_SCREENSHOTS_DIR: str = "screenshots"
+
+pub fn pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+pub fn timestamp_stem_from_ns(unix_ns: i64) -> str {
+    let dt = std.time.at_offset(std.time.Timestamp { ns: unix_ns }, 0i64)
+    std.time.format_civil(dt, "%Y%m%d_%H%M%S")
+}
+
+pub fn timestamp_display_from_ns(unix_ns: i64) -> str {
+    let dt = std.time.at_offset(std.time.Timestamp { ns: unix_ns }, 0i64)
+    std.time.format_civil(dt, "%Y-%m-%d %H:%M:%S")
+}
+
+pub fn parse_shot_timestamp_label(filename: str) -> str {
+    let s = if filename.starts_with("shot_") { filename[5..filename.len()] } else { filename }
+    let stem = if s.ends_with(".png") { s[0..s.len() - 4u64] } else { s }
+    if stem.len() >= 15u64 && stem.byte(8) == '_' {
+        let ok = true
+        for i in 0..8u64 {
+            let c = stem.byte(i)
+            if c < '0' || c > '9' { ok = false }
+        }
+        for i in 9..15u64 {
+            let c = stem.byte(i)
+            if c < '0' || c > '9' { ok = false }
+        }
+        if ok {
+            let y = stem[0..4]
+            let mo = stem[4..6]
+            let d = stem[6..8]
+            let hh = stem[9..11]
+            let mm = stem[11..13]
+            let ss = stem[13..15]
+            return "${y}-${mo}-${d} ${hh}:${mm}:${ss}"
+        }
+    }
+    stem.clone()
+}
+
+pub fn encode_rgba8_png(width: u32, height: u32, rgba: [u8]) -> Vec<u8> fails { image.Error } {
+    let img = image.Image { w: width, h: height, pixels: rgba.to_vec() }
+    image.png.encode(img)?
+}
+
+pub fn unique_shot_path(dir: str, stem: str) -> (str, str) needs { std.sys.Fs } {
+    let first_name = "shot_${stem}.png"
+    let first_path = std.path.join(dir, first_name)
+    let first_exists = try { std.sys.Fs.exists(first_path)? } catch { _ => false }
+    if !first_exists {
+        return (first_name, first_path)
+    }
+    for n in 2..1000u64 {
+        let name = "shot_${stem}_${n}.png"
+        let p = std.path.join(dir, name)
+        let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if !exists {
+            return (name, p)
+        }
+    }
+    let fallback = "shot_${stem}_extra.png"
+    (fallback, std.path.join(dir, fallback))
+}
+
+pub fn save_clean_screenshot(
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    screenshots_dir: str,
+) -> (studio_protocol.ScreenshotEntry, Vec<u8>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, image.Error } {
+    let dir = if screenshots_dir.trim().is_empty() { DEFAULT_SCREENSHOTS_DIR } else { screenshots_dir.trim() }
+    std.sys.Fs.make_dir_all(dir)?
+    let png = encode_rgba8_png(width, height, rgba)?
+    let now_ns = std.sys.Clock.wall().ns
+    let stem = timestamp_stem_from_ns(now_ns)
+    let (filename, file_path) = unique_shot_path(dir, stem)
+    std.sys.Fs.write(file_path, png.clone())?
+    let id = try { std.Uuid.v4()? } catch { _ => std.Uuid { hi: now_ns.to_u64(), lo: 1u64 } }
+    let entry = studio_protocol.ScreenshotEntry {
+        id,
+        timestamp_label: timestamp_display_from_ns(now_ns),
+        filename,
+        file_path,
+        width,
+        height,
+    }
+    (entry, png)
+}
+
+pub fn scan_recent_screenshots(
+    screenshots_dir: str,
+    limit: u64,
+) -> Vec<studio_protocol.ScreenshotEntry> needs { std.sys.Fs, std.sys.Random } {
+    let dir = if screenshots_dir.trim().is_empty() { DEFAULT_SCREENSHOTS_DIR } else { screenshots_dir.trim() }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return [] }
+    let names: Vec<str> = []
+    for e in entries {
+        let lower = std.text.ascii_lower_str(e.name)
+        if lower.ends_with(".png") {
+            names.push(e.name.clone())
+        }
+    }
+    // Sort lexicographically descending (shot_YYYYMMDD_HHMMSS.png puts newest first).
+    names.sort_by { a, b =>
+        if a > b { Ordering.Less } else if a < b { Ordering.Greater } else { Ordering.Equal }
+    }
+    let out: Vec<studio_protocol.ScreenshotEntry> = []
+    let count = if names.len() < limit { names.len() } else { limit }
+    for i in 0..count {
+        let fname = names[i].clone()
+        let fpath = std.path.join(dir, fname)
+        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(fpath)?) } catch { _ => .None }
+        let dims: (u32, u32) = match raw_opt {
+            .Some(raw) => match image.probe(raw, image.Caps.default()) {
+                .Some(hdr) => (hdr.w, hdr.h),
+                .None => (0u32, 0u32),
+            },
+            .None => (0u32, 0u32),
+        }
+        let id = try { std.Uuid.v4()? } catch { _ => std.Uuid { hi: i, lo: 2u64 } }
+        out.push(studio_protocol.ScreenshotEntry {
+            id,
+            timestamp_label: parse_shot_timestamp_label(fname),
+            filename: fname,
+            file_path: fpath,
+            width: dims.0,
+            height: dims.1,
+        })
+    }
+    out
+}

@@ -1,0 +1,682 @@
+// Shared pure-Blood Studio UI (caps: []) used by both studio_node (System 2) and operator_desk (System 3).
+namespace studio_ui
+
+@derive(Eq, Show)
+pub enum UiAction {
+    Noop
+    // Top bar
+    TakeCleanScreenshot
+    ToggleFullRecord
+    ToggleHotRecord
+    ToggleCleanFeed
+    OpenSettings
+    CloseSettings
+    ConnectToggle
+
+    // Overlays
+    AddTextOverlay
+    AddImageOverlay
+    AddWindowOverlay
+    PasteClipboardImage
+    SelectOverlay { id: std.Uuid }
+    ToggleVisible { id: std.Uuid }
+    ToggleLock { id: std.Uuid }
+    DeleteOverlay { id: std.Uuid }
+    MoveOverlay { id: std.Uuid, dx: f32, dy: f32 }
+    ResizeOverlay { id: std.Uuid, dw: f32, dh: f32 }
+    SetOverlayText { id: std.Uuid, text: str }
+    SetOverlayOpacity { id: std.Uuid, opacity: f32 }
+    SetOverlayFontSize { id: std.Uuid, size: f32 }
+    SetOverlayZ { id: std.Uuid, delta: i32 }
+    ToggleProjectorShow { id: std.Uuid }
+
+    // Zoom
+    NudgeZoom { delta: f32 }
+    ResetZoom
+
+    // Video / Audio / Talkback / Projector / Cursor Shield
+    SelectVideo { id: str }
+    RefreshDevices
+    ToggleDropdown { which: u8 }
+    SelectAudioInput { name: Option<str> }
+    SelectAudioOutput { name: Option<str> }
+    TogglePassthrough
+    SetAudioGain { gain: f32 }
+    ToggleAudioMute
+    SelectMonitorOutput { name: Option<str> }
+    ToggleMonitorEnabled
+    SetMonitorGain { gain: f32 }
+    ToggleMonitorMute
+    SelectTalkbackInput { name: Option<str> }
+    SelectTalkbackOutput { name: Option<str> }
+    ToggleTalkback
+    ToggleTalkbackPttMode
+    SetTalkbackPttHeld { held: bool }
+    SetTalkbackGain { gain: f32 }
+    SetTalkbackDucking { ducking: f32 }
+    SelectRecordAudioInput { name: Option<str> }
+    ToggleProjector
+    SelectProjectorMonitor { index: u64 }
+    ToggleProjectorTopmost
+    ToggleHideCursorOnDisplay2
+
+    // Recording & Whisper
+    ToggleAutoFullRecord
+    OpenRecordingsFolder
+    OpenScreenshotsFolder
+    OpenWhisperFolder
+    SelectWhisperModel { id: str }
+    DownloadWhisperModel { id: str }
+    PickCustomWhisperModel
+    DownloadWhisperRuntime
+    SelectWhisperLang { lang: str }
+    ToggleWhisperCuda
+    ToggleWhisperAuto
+    CopyTranscript { text: str }
+    TranscriptToOverlay { text: str }
+
+    // Screenshots
+    CopyScreenshot { path: str }
+    ScreenshotToOverlay { path: str }
+    ClearScreenshotHistory
+
+    // Settings & Updates
+    SetRecordingsDir { path: str }
+    SetScreenshotsDir { path: str }
+    SetWhisperDir { path: str }
+    BrowseRecordingsDir
+    BrowseScreenshotsDir
+    BrowseWhisperDir
+    SaveStoragePaths
+    ResetStoragePaths
+    CheckForUpdates
+    InstallUpdate
+    RestartApp
+
+    // Operator connection & window picker
+    SetHost { host: str }
+    SetPort { port: str }
+    SetToken { token: str }
+    RefreshWindows
+    SelectWindow { hwnd: i64 }
+}
+
+// Dropdown IDs
+pub const DD_VIDEO: u8 = 1u8
+pub const DD_AUDIO_IN: u8 = 2u8
+pub const DD_USER1_OUT: u8 = 3u8
+pub const DD_MON_OUT: u8 = 4u8
+pub const DD_TB_IN: u8 = 5u8
+pub const DD_TB_OUT: u8 = 6u8
+pub const DD_REC_IN: u8 = 7u8
+pub const DD_PROJ_MON: u8 = 8u8
+pub const DD_WHISPER_MODEL: u8 = 9u8
+pub const DD_WINDOW: u8 = 10u8
+
+pub struct StudioUiProps {
+    pub is_operator: bool = false
+    pub app_version: str = "0.6.0-blood.1"
+    pub snapshot: studio_protocol.NodeStateSnapshot = studio_protocol.NodeStateSnapshot {}
+    pub selected_overlay: Option<std.Uuid> = .None
+    pub view: MonitorViewState = MonitorViewState {}
+    pub monitor_has_frame: bool = false
+    pub shot_thumb_ready: bool = false
+    pub settings_open: bool = false
+    pub draft_paths: studio_protocol.StoragePaths = studio_protocol.StoragePaths {}
+    pub update_status_label: str = "Idle"
+    pub update_available_version: Option<str> = .None
+    pub update_notes: str = ""
+    pub update_progress: f32 = 0.0
+    pub update_ready_restart: bool = false
+    pub update_busy: bool = false
+    pub dup_audio_warning: bool = false
+    pub lan_info: str = ""
+    pub conn_host: str = "127.0.0.1"
+    pub conn_port: str = "9420"
+    pub conn_token: str = "studio-default"
+    pub connected: bool = false
+    pub rtt_ms: u32 = 0u32
+    pub open_dropdown: u8 = 0u8
+    pub status_toast: str = ""
+    pub cf_hk_label: str = "F9"
+    pub tb_hk_label: str = "F8"
+    pub hr_hk_label: str = "F10"
+}
+
+priv fn draw_pill(mut v: ui.View<UiAction>, key: str, text: str, bg: ui.Color, fg: ui.Color) {
+    let st = v.style(pill_style(bg, fg))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: st }) { mut v =>
+        let ts = v.style(ui.Style { color: .Some(fg), font: ui.Font { size_pt: 11.0 } })
+        v.label_styled(text, ts)
+    }
+}
+
+priv fn btn(mut v: ui.View<UiAction>, key: str, label: str, kind: ui.kit.ButtonKind, disabled: bool, move msg: UiAction) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm, disabled }, .Dark, move msg)
+}
+
+priv fn find_selected(overlays: [studio_protocol.OverlaySpec], sel: Option<std.Uuid>) -> Option<u64> {
+    let target = match sel {
+        .Some(id) => id,
+        .None => return .None,
+    }
+    let i = 0u64
+    while i < overlays.len() {
+        if overlays[i].id == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn overlay_label(ov: studio_protocol.OverlaySpec) -> str {
+    let prefix = if ov.transform.locked { "[L] " } else { "" }
+    let vis = if ov.transform.visible { "" } else { " (off)" }
+    "${prefix}${ov.name}${vis}"
+}
+
+priv fn draw_topbar(props: StudioUiProps, mut v: ui.View<UiAction>) {
+    let tb_st = v.style(topbar_style())
+    let title_st = v.style(ui.Style { color: .Some(TEXT_MAIN), font: ui.Font { size_pt: 15.0 } })
+    let muted_st = v.style(muted_style())
+    let snap = props.snapshot
+    let hr = snap.hot_record
+
+    v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: tb_st }) { mut v =>
+        // Left: title + tally pills
+        v.row("tb_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let title = if props.is_operator { "Operator Desk" } else { "Studio Node" }
+            v.label_styled(title, title_st)
+            draw_pill(mut v, "ver_pill", "v${props.app_version}", CARD_ALT, TEXT_MUTED)
+            if snap.clean_feed_bypass {
+                draw_pill(mut v, "cf_tally", "CLEAN FEED", AMBER, BG_DARK)
+            } else {
+                draw_pill(mut v, "live_tally", "LIVE", GREEN, BG_DARK)
+            }
+            if snap.talkback_live {
+                draw_pill(mut v, "tb_tally", "TALKBACK", LIVE_RED, TEXT_MAIN)
+            }
+            if hr.full_recording {
+                draw_pill(mut v, "full_tally", "FULL REC ${hr.full_recording_elapsed_secs.to_i64()}s", AMBER, BG_DARK)
+            }
+            if hr.recording {
+                draw_pill(mut v, "hot_tally", "HOT REC ${hr.recording_elapsed_secs.to_i64()}s", LIVE_RED, TEXT_MAIN)
+            }
+        }
+
+        // Right: primary action buttons
+        v.row("tb_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            btn(mut v, "shot_btn", "Shot", .Secondary, false, .TakeCleanScreenshot)
+            btn(mut v, "full_rec_btn", if hr.full_recording { "Stop Full" } else { "● Full" }, if hr.full_recording { .Danger } else { .Secondary }, false, .ToggleFullRecord)
+            btn(mut v, "hot_rec_btn", if hr.recording { "Stop Hot" } else { "● Hot" }, if hr.recording { .Danger } else { .Primary }, false, .ToggleHotRecord)
+            btn(mut v, "cf_btn", if snap.clean_feed_bypass { "Overlays ON" } else { "Clean feed" }, if snap.clean_feed_bypass { .Primary } else { .Secondary }, false, .ToggleCleanFeed)
+            let set_lbl = match props.update_available_version {
+                .Some(ver) => "Settings (! ${ver})",
+                .None => "Settings",
+            }
+            btn(mut v, "settings_btn", set_lbl, if props.update_available_version is .Some(_) { .Primary } else { .Secondary }, false, .OpenSettings)
+            if props.is_operator {
+                let conn_lbl = if props.connected { "Disconnect (${props.rtt_ms}ms)" } else { "Connect" }
+                btn(mut v, "conn_btn", conn_lbl, if props.connected { .Danger } else { .Primary }, false, .ConnectToggle)
+            } else {
+                v.label_styled(props.lan_info, muted_st)
+            }
+        }
+    }
+}
+
+priv fn draw_left_overlays(props: StudioUiProps, mut v: ui.View<UiAction>) {
+    let pan_st = v.style(panel_style())
+    let sec_st = v.style(section_title_style())
+    let muted_st = v.style(muted_style())
+    let card_st = v.style(card_style())
+    let sel_st = v.style(selected_layer_style())
+    let lock_st = v.style(locked_layer_style())
+    let norm_st = v.style(layer_style())
+    let overlays = props.snapshot.overlays
+
+    v.col("left_panel", ui.Box { w: .Fixed { pt: 290.0 }, h: .Fill, gap: 8.0, style: pan_st }) { mut v =>
+        v.label_styled("Overlays", sec_st)
+        v.row("ov_add_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            btn(mut v, "add_txt", "+ Text", .Primary, false, .AddTextOverlay)
+            btn(mut v, "add_img", "+ Image", .Secondary, false, .AddImageOverlay)
+            btn(mut v, "paste_img", "Paste", .Secondary, false, .PasteClipboardImage)
+        }
+        v.row("ov_win_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            btn(mut v, "ref_win", "Windows", .Ghost, false, .RefreshWindows)
+            btn(mut v, "add_win", "+ Window", .Secondary, false, .AddWindowOverlay)
+        }
+
+        // Layers list
+        v.scroll("ov_list", ui.Box { w: .Fill, h: .Fixed { pt: 240.0 }, gap: 4.0 }) { mut v =>
+            if overlays.len() == 0u64 {
+                v.label_styled("No overlays yet", muted_st)
+            }
+            let i = 0u64
+            while i < overlays.len() {
+                let ov = overlays[i]
+                let is_sel = match props.selected_overlay {
+                    .Some(sid) => sid == ov.id,
+                    .None => false,
+                }
+                let st = if is_sel { sel_st } else if ov.transform.locked { lock_st } else { norm_st }
+                let row_key = "ov_row_${i}"
+                v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween, style: st }) { mut v =>
+                    btn(mut v, "ov_sel_${i}", overlay_label(ov), if is_sel { .Primary } else { .Ghost }, false, .SelectOverlay { id: ov.id })
+                    v.row("ov_acts_${i}", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                        btn(mut v, "ov_vis_${i}", if ov.transform.visible { "V" } else { "-" }, .Ghost, false, .ToggleVisible { id: ov.id })
+                        btn(mut v, "ov_lck_${i}", if ov.transform.locked { "L" } else { "U" }, if ov.transform.locked { .Primary } else { .Ghost }, false, .ToggleLock { id: ov.id })
+                        btn(mut v, "ov_del_${i}", "X", .Danger, ov.transform.locked, .DeleteOverlay { id: ov.id })
+                    }
+                }
+                i += 1u64
+            }
+        }
+
+        // Inspector
+        v.scroll("ov_inspector", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: card_st }) { mut v =>
+            v.label_styled("Inspector", sec_st)
+            match find_selected(overlays, props.selected_overlay) {
+                .None => {
+                    v.label_styled("Select an overlay to inspect", muted_st)
+                },
+                .Some(idx) => {
+                    let ov = overlays[idx]
+                    let t = ov.transform
+                    let locked = t.locked
+                    ui.kit.checkbox(mut v, "insp_lock", "Lock overlay (L)", if locked { .Checked } else { .Unchecked }, .ToggleLock { id: ov.id }, .Dark)
+                    ui.kit.checkbox(mut v, "insp_proj", "Show on Display 2", if t.show_on_projector { .Checked } else { .Unchecked }, .ToggleProjectorShow { id: ov.id }, .Dark)
+
+                    if locked {
+                        draw_pill(mut v, "locked_pill", "LOCKED — edits disabled", AMBER, BG_DARK)
+                    }
+
+                    match ov.kind {
+                        .Text { content, font_size, .. } => {
+                            let oid = ov.id
+                            let rtl_tag = if contains_rtl(content) { "Text (RTL Persian)" } else { "Text" }
+                            v.field("insp_txt", rtl_tag, content, ui.FieldSpec {}, { move s => .SetOverlayText { id: oid, text: s } })
+                            let oid2 = ov.id
+                            ui.kit.slider(mut v, "insp_fs", "Font size", font_size, ui.kit.SliderSpec { min: 14.0, max: 120.0, step: 1.0, width: 230.0, disabled: locked }, .Dark, { f => .SetOverlayFontSize { id: oid2, size: f } })
+                        },
+                        .Image { name, width, height } => {
+                            v.label_styled("Image: ${name} (${width}x${height})", muted_st)
+                        },
+                        .LiveWindow { source_label, .. } => {
+                            v.label_styled("Window: ${source_label}", muted_st)
+                        },
+                    }
+
+                    let oid3 = ov.id
+                    ui.kit.slider(mut v, "insp_op", "Opacity", t.opacity, ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.02, width: 230.0, disabled: locked }, .Dark, { f => .SetOverlayOpacity { id: oid3, opacity: f } })
+
+                    v.label_styled("Position / Size", muted_st)
+                    v.row("nudge_pos", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        btn(mut v, "mv_l", "←", .Secondary, locked, .MoveOverlay { id: ov.id, dx: -0.02, dy: 0.0 })
+                        btn(mut v, "mv_r", "→", .Secondary, locked, .MoveOverlay { id: ov.id, dx: 0.02, dy: 0.0 })
+                        btn(mut v, "mv_u", "↑", .Secondary, locked, .MoveOverlay { id: ov.id, dx: 0.0, dy: -0.02 })
+                        btn(mut v, "mv_d", "↓", .Secondary, locked, .MoveOverlay { id: ov.id, dx: 0.0, dy: 0.02 })
+                    }
+                    v.row("nudge_sz", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        btn(mut v, "sz_w-", "W-", .Secondary, locked, .ResizeOverlay { id: ov.id, dw: -0.03, dh: 0.0 })
+                        btn(mut v, "sz_w+", "W+", .Secondary, locked, .ResizeOverlay { id: ov.id, dw: 0.03, dh: 0.0 })
+                        btn(mut v, "sz_h-", "H-", .Secondary, locked, .ResizeOverlay { id: ov.id, dw: 0.0, dh: -0.03 })
+                        btn(mut v, "sz_h+", "H+", .Secondary, locked, .ResizeOverlay { id: ov.id, dw: 0.0, dh: 0.03 })
+                    }
+                    v.row("z_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        btn(mut v, "z_dn", "Z-", .Secondary, locked, .SetOverlayZ { id: ov.id, delta: -1i32 })
+                        btn(mut v, "z_up", "Z+", .Secondary, locked, .SetOverlayZ { id: ov.id, delta: 1i32 })
+                        v.label_styled("z=${t.z_index}", muted_st)
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn draw_center_monitor(props: StudioUiProps, mut v: ui.View<UiAction>) {
+    let mon_st = v.style(monitor_frame_style())
+    let muted_st = v.style(muted_style())
+    let tel = props.snapshot.telemetry
+
+    v.col("center_panel", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center, pad: insets_all(10.0) }) { mut v =>
+        if props.is_operator {
+            v.row("op_conn_bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.field("op_host", "Host", props.conn_host, ui.FieldSpec { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 28.0 } }, { move s => .SetHost { host: s } })
+                v.field("op_port", "Port", props.conn_port, ui.FieldSpec { w: .Fixed { pt: 76.0 }, h: .Fixed { pt: 28.0 } }, { move s => .SetPort { port: s } })
+                v.field("op_tok", "Token", props.conn_token, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 } }, { move s => .SetToken { token: s } })
+            }
+        }
+
+        v.col("mon_wrap", ui.Box { w: .Fixed { pt: 736.0 }, h: .Fixed { pt: 414.0 }, align: .Center, justify: .Center, style: mon_st }) { mut v =>
+            if props.monitor_has_frame {
+                v.image("monitor", ui.Size { w: 720.0, h: 405.0 }, ui.ImageId.external(MONITOR_SLOT))
+            } else {
+                v.label_styled(if props.is_operator { "Waiting for System 2 preview stream…" } else { "Waiting for video signal…" }, muted_st)
+            }
+        }
+
+        // Zoom + telemetry footer
+        v.row("mon_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("zoom_ctrl", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                btn(mut v, "zm_out", "−", .Secondary, false, .NudgeZoom { delta: -0.25 })
+                draw_pill(mut v, "zm_pct", "${props.view.zoom_percent()}%", CARD_ALT, TEXT_MAIN)
+                btn(mut v, "zm_in", "+", .Secondary, false, .NudgeZoom { delta: 0.25 })
+                btn(mut v, "zm_rst", "Reset", .Ghost, !props.view.is_zoomed(), .ResetZoom)
+            }
+            let lock_str = if tel.signal_locked { "LOCKED" } else { "NO SIGNAL" }
+            v.label_styled("${tel.capture_width}x${tel.capture_height} @ ${tel.capture_fps.to_i64()} fps  ${tel.pixel_format}  ${lock_str}", muted_st)
+        }
+
+        if props.status_toast.len() > 0u64 {
+            let toast_st = v.style(card_style())
+            v.row("toast_bar", ui.Box { w: .Fill, h: .Hug, style: toast_st }) { mut v =>
+                v.label_styled(props.status_toast, muted_st)
+            }
+        }
+    }
+}
+
+priv fn draw_right_controls(props: StudioUiProps, mut v: ui.View<UiAction>) {
+    let pan_st = v.style(panel_style())
+    let card_st = v.style(card_style())
+    let sec_st = v.style(section_title_style())
+    let muted_st = v.style(muted_style())
+    let warn_st = v.style(warning_style())
+    let snap = props.snapshot
+    let hr = snap.hot_record
+
+    v.scroll("right_panel", ui.Box { w: .Fixed { pt: 360.0 }, h: .Fill, gap: 8.0, style: pan_st }) { mut v =>
+        // 1. Video Source
+        v.col("card_video", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+            v.row("vid_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.label_styled("Video Capture", sec_st)
+                btn(mut v, "ref_dev", "Refresh", .Ghost, false, .RefreshDevices)
+            }
+            let v_opts: Vec<str> = []
+            let v_sel: Option<u64> = .None
+            let vi = 0u64
+            while vi < snap.video_devices.len() {
+                v_opts.push(snap.video_devices[vi].name.clone())
+                if snap.active_video_device == snap.video_devices[vi].id { v_sel = .Some(vi) }
+                vi += 1u64
+            }
+            ui.kit.select(mut v, "sel_vid", "Select capture device", v_opts.view_of(), v_sel, props.open_dropdown == DD_VIDEO, .Dark, .ToggleDropdown { which: DD_VIDEO }, { ix =>
+                if ix < snap.video_devices.len() { .SelectVideo { id: snap.video_devices[ix].id.clone() } } else { .Noop }
+            })
+        }
+
+        // 2. Audio Mixer (per-section routing)
+        v.col("card_audio", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+            v.label_styled("Audio Routing & Talkback", sec_st)
+            let ain_opts: Vec<str> = ["Default input"]
+            let ain_sel: Option<u64> = .Some(0u64)
+            let ai = 0u64
+            while ai < snap.audio_inputs.len() {
+                ain_opts.push(snap.audio_inputs[ai].name.clone())
+                if snap.active_audio_input == .Some(snap.audio_inputs[ai].name.clone()) { ain_sel = .Some(ai + 1u64) }
+                ai += 1u64
+            }
+            ui.kit.select(mut v, "sel_ain", "System 1 input", ain_opts.view_of(), ain_sel, props.open_dropdown == DD_AUDIO_IN, .Dark, .ToggleDropdown { which: DD_AUDIO_IN }, { ix =>
+                if ix == 0u64 { .SelectAudioInput { name: .None } }
+                else if ix - 1u64 < snap.audio_inputs.len() { .SelectAudioInput { name: .Some(snap.audio_inputs[ix - 1u64].name.clone()) } }
+                else { .Noop }
+            })
+            ui.kit.progress_bar(mut v, "vu_main", snap.audio_peak_level, 300.0, .Dark)
+
+            // User 1 direct output
+            ui.kit.switch_compact(mut v, "sw_u1", "Send to User 1", snap.audio_passthrough, .TogglePassthrough, .Dark)
+            ui.kit.checkbox(mut v, "cb_u1_mute", "Mute User 1", if snap.audio_muted { .Checked } else { .Unchecked }, .ToggleAudioMute, .Dark)
+            ui.kit.slider(mut v, "sl_u1_g", "User 1 Gain", snap.audio_gain, ui.kit.SliderSpec { min: 0.0, max: 2.0, step: 0.05, width: 290.0 }, .Dark, { g => .SetAudioGain { gain: g } })
+
+            let aout_opts: Vec<str> = ["Default output"]
+            let u1_sel: Option<u64> = .Some(0u64)
+            let mon_sel: Option<u64> = .Some(0u64)
+            let ao = 0u64
+            while ao < snap.audio_outputs.len() {
+                let nm = snap.audio_outputs[ao].name.clone()
+                aout_opts.push(nm.clone())
+                if snap.active_audio_output == .Some(nm.clone()) { u1_sel = .Some(ao + 1u64) }
+                if snap.monitor_output == .Some(nm) { mon_sel = .Some(ao + 1u64) }
+                ao += 1u64
+            }
+            ui.kit.select(mut v, "sel_u1_out", "User 1 headphones", aout_opts.view_of(), u1_sel, props.open_dropdown == DD_USER1_OUT, .Dark, .ToggleDropdown { which: DD_USER1_OUT }, { ix =>
+                if ix == 0u64 { .SelectAudioOutput { name: .None } }
+                else if ix - 1u64 < snap.audio_outputs.len() { .SelectAudioOutput { name: .Some(snap.audio_outputs[ix - 1u64].name.clone()) } }
+                else { .Noop }
+            })
+
+            // Studio Monitor (System 2) — capture-only invariant
+            ui.kit.switch_compact(mut v, "sw_mon", "Monitor on System 2 (capture only)", snap.monitor_enabled, .ToggleMonitorEnabled, .Dark)
+            ui.kit.checkbox(mut v, "cb_mon_mute", "Mute Monitor", if snap.monitor_muted { .Checked } else { .Unchecked }, .ToggleMonitorMute, .Dark)
+            ui.kit.slider(mut v, "sl_mon_g", "Monitor Gain", snap.monitor_gain, ui.kit.SliderSpec { min: 0.0, max: 2.0, step: 0.05, width: 290.0 }, .Dark, { g => .SetMonitorGain { gain: g } })
+            ui.kit.select(mut v, "sel_mon_out", "Monitor output", aout_opts.view_of(), mon_sel, props.open_dropdown == DD_MON_OUT, .Dark, .ToggleDropdown { which: DD_MON_OUT }, { ix =>
+                if ix == 0u64 { .SelectMonitorOutput { name: .None } }
+                else if ix - 1u64 < snap.audio_outputs.len() { .SelectMonitorOutput { name: .Some(snap.audio_outputs[ix - 1u64].name.clone()) } }
+                else { .Noop }
+            })
+
+            if props.dup_audio_warning {
+                v.row("dup_warn", ui.Box { w: .Fill, h: .Hug, style: warn_st }) { mut v =>
+                    v.label_styled("Warning: Monitor & User 1 share same output (deduplicated)", muted_st)
+                }
+            }
+
+            // One-way Talkback
+            ui.kit.switch_compact(mut v, "sw_tb", "One-way Talkback (${props.tb_hk_label})", snap.talkback_enabled, .ToggleTalkback, .Dark)
+            ui.kit.checkbox(mut v, "cb_tb_ptt", "Push-to-talk mode", if snap.talkback_push_to_talk { .Checked } else { .Unchecked }, .ToggleTalkbackPttMode, .Dark)
+            ui.kit.slider(mut v, "sl_tb_g", "Talkback Gain", snap.talkback_gain, ui.kit.SliderSpec { min: 0.0, max: 2.5, step: 0.05, width: 290.0 }, .Dark, { g => .SetTalkbackGain { gain: g } })
+            ui.kit.slider(mut v, "sl_tb_d", "Ducking", snap.talkback_ducking, ui.kit.SliderSpec { min: 0.0, max: 0.9, step: 0.05, width: 290.0 }, .Dark, { g => .SetTalkbackDucking { ducking: g } })
+            ui.kit.progress_bar(mut v, "vu_tb", snap.talkback_peak_level, 300.0, .Dark)
+
+            let tb_in_opts: Vec<str> = ["None"]
+            let tb_in_sel: Option<u64> = .Some(0u64)
+            let rec_in_opts: Vec<str> = ["Same as System 1 input"]
+            let rec_in_sel: Option<u64> = .Some(0u64)
+            let ti = 0u64
+            while ti < snap.audio_inputs.len() {
+                let nm = snap.audio_inputs[ti].name.clone()
+                tb_in_opts.push(nm.clone())
+                rec_in_opts.push(nm.clone())
+                if snap.talkback_input == .Some(nm.clone()) { tb_in_sel = .Some(ti + 1u64) }
+                if snap.record_audio_input == .Some(nm) { rec_in_sel = .Some(ti + 1u64) }
+                ti += 1u64
+            }
+            ui.kit.select(mut v, "sel_tb_in", "Talkback mic", tb_in_opts.view_of(), tb_in_sel, props.open_dropdown == DD_TB_IN, .Dark, .ToggleDropdown { which: DD_TB_IN }, { ix =>
+                if ix == 0u64 { .SelectTalkbackInput { name: .None } }
+                else if ix - 1u64 < snap.audio_inputs.len() { .SelectTalkbackInput { name: .Some(snap.audio_inputs[ix - 1u64].name.clone()) } }
+                else { .Noop }
+            })
+            let tb_out_opts: Vec<str> = ["Same as User 1 headphones"]
+            let tb_out_sel: Option<u64> = .Some(0u64)
+            let to = 0u64
+            while to < snap.audio_outputs.len() {
+                let nm = snap.audio_outputs[to].name.clone()
+                tb_out_opts.push(nm.clone())
+                if snap.talkback_output == .Some(nm) { tb_out_sel = .Some(to + 1u64) }
+                to += 1u64
+            }
+            ui.kit.select(mut v, "sel_tb_out", "Talkback output", tb_out_opts.view_of(), tb_out_sel, props.open_dropdown == DD_TB_OUT, .Dark, .ToggleDropdown { which: DD_TB_OUT }, { ix =>
+                if ix == 0u64 { .SelectTalkbackOutput { name: .None } }
+                else if ix - 1u64 < snap.audio_outputs.len() { .SelectTalkbackOutput { name: .Some(snap.audio_outputs[ix - 1u64].name.clone()) } }
+                else { .Noop }
+            })
+            ui.kit.select(mut v, "sel_rec_in", "Hot Record audio input", rec_in_opts.view_of(), rec_in_sel, props.open_dropdown == DD_REC_IN, .Dark, .ToggleDropdown { which: DD_REC_IN }, { ix =>
+                if ix == 0u64 { .SelectRecordAudioInput { name: .None } }
+                else if ix - 1u64 < snap.audio_inputs.len() { .SelectRecordAudioInput { name: .Some(snap.audio_inputs[ix - 1u64].name.clone()) } }
+                else { .Noop }
+            })
+        }
+
+        // 3. Display 2 Projector & Cursor Shield
+        v.col("card_proj", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+            v.label_styled("Display 2 Projector & Cursor Shield", sec_st)
+            ui.kit.switch_compact(mut v, "sw_proj", "Projector enabled (unzoomed)", snap.projector_enabled, .ToggleProjector, .Dark)
+            ui.kit.checkbox(mut v, "cb_proj_top", "Always on top", if snap.projector_topmost { .Checked } else { .Unchecked }, .ToggleProjectorTopmost, .Dark)
+            ui.kit.checkbox(mut v, "cb_shield", "Hide S2 cursor on Display 2", if snap.confine_cursor_to_primary { .Checked } else { .Unchecked }, .ToggleHideCursorOnDisplay2, .Dark)
+            let m_opts: Vec<str> = []
+            let m_sel: Option<u64> = .None
+            let mi = 0u64
+            while mi < snap.monitors.len() {
+                let m = snap.monitors[mi]
+                m_opts.push("${m.index}: ${m.name} (${m.width}x${m.height})")
+                if snap.projector_monitor_index == m.index { m_sel = .Some(mi) }
+                mi += 1u64
+            }
+            ui.kit.select(mut v, "sel_pmon", "Projector monitor", m_opts.view_of(), m_sel, props.open_dropdown == DD_PROJ_MON, .Dark, .ToggleDropdown { which: DD_PROJ_MON }, { ix =>
+                if ix < snap.monitors.len() { .SelectProjectorMonitor { index: snap.monitors[ix].index } } else { .Noop }
+            })
+        }
+
+        // 4. Dual Recording & Whisper Large
+        v.col("card_rec", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+            v.label_styled("Recording & Whisper Large", sec_st)
+            ui.kit.checkbox(mut v, "cb_autofull", "Auto-start Full record on launch", if hr.auto_full_record { .Checked } else { .Unchecked }, .ToggleAutoFullRecord, .Dark)
+            if hr.full_recording_status.len() > 0u64 {
+                v.label_styled("Full: ${hr.full_recording_status}", muted_st)
+            }
+            v.row("rec_btns", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                btn(mut v, "rc_full", if hr.full_recording { "Stop Full" } else { "● Full" }, if hr.full_recording { .Danger } else { .Secondary }, false, .ToggleFullRecord)
+                btn(mut v, "rc_hot", if hr.recording { "Stop Hot" } else { "● Hot (${props.hr_hk_label})" }, if hr.recording { .Danger } else { .Primary }, false, .ToggleHotRecord)
+                btn(mut v, "rc_dir", "Folder", .Ghost, false, .OpenRecordingsFolder)
+            }
+
+            let wm_opts: Vec<str> = []
+            let wm_sel: Option<u64> = .None
+            let wi = 0u64
+            while wi < hr.models.len() {
+                let m = hr.models[wi]
+                let tag = if m.installed { " [OK]" } else { " (${m.size_mb} MB)" }
+                wm_opts.push("${m.label}${tag}")
+                if hr.selected_model_id == m.id { wm_sel = .Some(wi) }
+                wi += 1u64
+            }
+            ui.kit.select(mut v, "sel_wm", "Whisper model", wm_opts.view_of(), wm_sel, props.open_dropdown == DD_WHISPER_MODEL, .Dark, .ToggleDropdown { which: DD_WHISPER_MODEL }, { ix =>
+                if ix < hr.models.len() { .SelectWhisperModel { id: hr.models[ix].id.clone() } } else { .Noop }
+            })
+            let rt_ok = hr.cuda_runtime_installed || hr.cpu_runtime_installed
+            v.row("w_btns", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                btn(mut v, "w_dl", "Download model", .Secondary, false, .DownloadWhisperModel { id: hr.selected_model_id.clone() })
+                btn(mut v, "w_rt", if rt_ok { "Runtime OK" } else { "Get runtime" }, .Secondary, false, .DownloadWhisperRuntime)
+                btn(mut v, "w_pick", ".bin…", .Ghost, false, .PickCustomWhisperModel)
+            }
+            ui.kit.checkbox(mut v, "cb_cuda", "CUDA GPU (CPU fallback)", if hr.whisper_use_cuda { .Checked } else { .Unchecked }, .ToggleWhisperCuda, .Dark)
+            ui.kit.checkbox(mut v, "cb_wauto", "Auto-transcribe Hot clips", if hr.auto_transcribe { .Checked } else { .Unchecked }, .ToggleWhisperAuto, .Dark)
+            v.row("w_lang", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                btn(mut v, "wl_fa", "FA", if hr.whisper_language == "fa" { .Primary } else { .Secondary }, false, .SelectWhisperLang { lang: "fa" })
+                btn(mut v, "wl_auto", "Auto", if hr.whisper_language == "auto" { .Primary } else { .Secondary }, false, .SelectWhisperLang { lang: "auto" })
+                btn(mut v, "wl_en", "EN", if hr.whisper_language == "en" { .Primary } else { .Secondary }, false, .SelectWhisperLang { lang: "en" })
+            }
+            if hr.downloading {
+                ui.kit.progress_bar(mut v, "w_prog", hr.download_progress, 300.0, .Dark)
+            }
+            if hr.whisper_status.len() > 0u64 {
+                v.label_styled(hr.whisper_status, muted_st)
+            }
+            if hr.latest_transcript is .Some(latest) {
+                v.label_styled(latest.text, muted_st)
+                v.row("tr_acts", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    btn(mut v, "tr_cp", "Copy text", .Secondary, false, .CopyTranscript { text: latest.text.clone() })
+                    btn(mut v, "tr_ov", "+ Overlay", .Primary, false, .TranscriptToOverlay { text: latest.text.clone() })
+                }
+            }
+        }
+
+        // 5. Screenshots History
+        v.col("card_shots", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+            v.row("sh_hdr", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.label_styled("Clean Screenshots", sec_st)
+                v.row("sh_hdr_b", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                    btn(mut v, "sh_dir", "Folder", .Ghost, false, .OpenScreenshotsFolder)
+                    btn(mut v, "sh_clr", "Clear", .Ghost, false, .ClearScreenshotHistory)
+                }
+            }
+            if props.shot_thumb_ready {
+                v.image("shot_thumb", ui.Size { w: 280.0, h: 158.0 }, ui.ImageId.external(SCREENSHOT_SLOT))
+            }
+            if snap.screenshots.len() == 0u64 {
+                v.label_styled("No screenshots yet (click Shot)", muted_st)
+            } else {
+                let si = 0u64
+                while si < snap.screenshots.len() && si < 5u64 {
+                    let s = snap.screenshots[si]
+                    v.row("sh_row_${si}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.label_styled(s.timestamp_label, muted_st)
+                        v.row("sh_acts_${si}", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                            btn(mut v, "sh_cp_${si}", "Copy", .Ghost, false, .CopyScreenshot { path: s.file_path.clone() })
+                            btn(mut v, "sh_ov_${si}", "+ Overlay", .Ghost, false, .ScreenshotToOverlay { path: s.file_path.clone() })
+                        }
+                    }
+                    si += 1u64
+                }
+            }
+        }
+
+        // 6. Global Hotkeys status
+        v.col("card_hk", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+            v.label_styled("Global Hotkeys", sec_st)
+            v.label_styled("Talkback: ${props.tb_hk_label}   Clean Feed: ${props.cf_hk_label}   Hot Rec: ${props.hr_hk_label}", muted_st)
+        }
+    }
+}
+
+priv fn draw_settings_dialog(props: StudioUiProps, mut v: ui.View<UiAction>) {
+    let sec_st = v.style(section_title_style())
+    let muted_st = v.style(muted_style())
+    ui.kit.dialog(mut v, "settings_dlg", props.settings_open, "Settings — Storage Paths & Updates", .Dark, .CloseSettings) { mut v =>
+        v.col("set_body", ui.Box { w: .Fixed { pt: 500.0 }, h: .Hug, gap: 10.0 }) { mut v =>
+            v.label_styled("Storage Paths", sec_st)
+            v.row("sp_rec", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .End }) { mut v =>
+                v.field("f_rec_dir", "Recordings folder", props.draft_paths.recordings_dir, ui.FieldSpec {}, { move s => .SetRecordingsDir { path: s } })
+                btn(mut v, "b_rec", "Browse…", .Secondary, false, .BrowseRecordingsDir)
+                btn(mut v, "o_rec", "Open", .Ghost, false, .OpenRecordingsFolder)
+            }
+            v.row("sp_shot", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .End }) { mut v =>
+                v.field("f_shot_dir", "Screenshots folder", props.draft_paths.screenshots_dir, ui.FieldSpec {}, { move s => .SetScreenshotsDir { path: s } })
+                btn(mut v, "b_shot", "Browse…", .Secondary, false, .BrowseScreenshotsDir)
+                btn(mut v, "o_shot", "Open", .Ghost, false, .OpenScreenshotsFolder)
+            }
+            v.row("sp_wh", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .End }) { mut v =>
+                v.field("f_wh_dir", "Whisper folder", props.draft_paths.whisper_dir, ui.FieldSpec {}, { move s => .SetWhisperDir { path: s } })
+                btn(mut v, "b_wh", "Browse…", .Secondary, false, .BrowseWhisperDir)
+                btn(mut v, "o_wh", "Open", .Ghost, false, .OpenWhisperFolder)
+            }
+            v.row("sp_save_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                btn(mut v, "sp_save", "Save paths", .Primary, false, .SaveStoragePaths)
+                btn(mut v, "sp_rst", "Reset defaults", .Secondary, false, .ResetStoragePaths)
+            }
+
+            ui.kit.divider_oriented(mut v, "dlg_div", .Horizontal, .Dark)
+            v.label_styled("Application Updates (v${props.app_version})", sec_st)
+            v.label_styled(props.update_status_label, muted_st)
+            if props.update_notes.len() > 0u64 {
+                v.label_styled(props.update_notes, muted_st)
+            }
+            if props.update_busy {
+                ui.kit.progress_bar(mut v, "upd_prog", props.update_progress, 440.0, .Dark)
+            }
+            v.row("upd_btns", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                btn(mut v, "upd_chk", "Check for updates", .Secondary, props.update_busy, .CheckForUpdates)
+                if props.update_available_version is .Some(_) && !props.update_ready_restart {
+                    btn(mut v, "upd_go", "Download & Install", .Primary, props.update_busy, .InstallUpdate)
+                }
+                if props.update_ready_restart {
+                    btn(mut v, "upd_rst", "Restart now", .Primary, false, .RestartApp)
+                }
+                btn(mut v, "dlg_close", "Close", .Ghost, false, .CloseSettings)
+            }
+        }
+    }
+}
+
+pub fn draw_studio_ui(props: StudioUiProps, mut v: ui.View<UiAction>) {
+    let root_st = v.style(ui.Style { bg: .Some(BG_DARK) })
+    v.col("studio_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        draw_topbar(props, mut v)
+        v.row("studio_main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_left_overlays(props, mut v)
+            draw_center_monitor(props, mut v)
+            draw_right_controls(props, mut v)
+        }
+        draw_settings_dialog(props, mut v)
+    }
+}

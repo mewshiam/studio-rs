@@ -1,0 +1,101 @@
+// Length-prefixed TCP frame I/O over std.sys.Net (handles partial writes via send_from).
+// Wire format: [u32_le payload_len] [payload bytes], capped at MAX_FRAME_SIZE (32 MiB).
+namespace studio_net
+
+pub enum NetError {
+    Io { kind: std.sys.IoKind }
+    Closed
+    WouldBlock
+    Protocol { err: studio_protocol.ProtocolError }
+    InvalidAddress { addr: str }
+    AuthFailed { reason: str }
+}
+
+pub fn write_all_bytes(fd: std.os.Fd, data: [u8]) -> () needs { std.sys.Net } fails { NetError } {
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let sent: u64 = 0u64
+    loop {
+        if sent >= tx.len() { break }
+        let wrote = try {
+            std.sys.Net.send_from(fd, tx, sent)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    continue
+                }
+                fail NetError.Io { kind }
+            }
+        }
+        if wrote == 0u64 {
+            fail NetError.Closed
+        }
+        sent += wrote
+    }
+}
+
+pub fn write_frame(fd: std.os.Fd, payload: [u8]) -> () needs { std.sys.Net } fails { NetError } {
+    let framed = try {
+        studio_protocol.wrap_frame(payload)?
+    } catch {
+        err => fail NetError.Protocol { err }
+    }
+    write_all_bytes(fd, framed)?
+}
+
+pub fn read_exact(fd: std.os.Fd, n: u64, allow_initial_would_block: bool) -> Vec<u8> needs { std.sys.Net } fails { NetError } {
+    let buf = std.bytes.Bytes.with_capacity(n)
+    loop {
+        if buf.len() >= n { break }
+        let want = n - buf.len()
+        let got = try {
+            std.sys.Net.recv_upto(fd, mut buf, want)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    if allow_initial_would_block && buf.len() == 0u64 {
+                        fail NetError.WouldBlock
+                    }
+                    continue
+                }
+                fail NetError.Io { kind }
+            }
+        }
+        if got == 0u64 {
+            fail NetError.Closed
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn try_read_frame(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } fails { NetError } {
+    let hdr_opt: Option<Vec<u8>> = try {
+        .Some(read_exact(fd, 4u64, true)?)
+    } catch {
+        NetError.WouldBlock => .None,
+        e => fail e,
+    }
+    let .Some(hdr) = hdr_opt else { return .None }
+    let len = std.bytes.load_u32_le(hdr, 0u64).to_u64()
+    if len > studio_protocol.MAX_FRAME_SIZE {
+        fail NetError.Protocol { err: studio_protocol.ProtocolError.FrameTooLarge { len } }
+    }
+    .Some(read_exact(fd, len, false)?)
+}
+
+pub fn read_frame_blocking(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { NetError } {
+    let hdr = read_exact(fd, 4u64, false)?
+    let len = std.bytes.load_u32_le(hdr, 0u64).to_u64()
+    if len > studio_protocol.MAX_FRAME_SIZE {
+        fail NetError.Protocol { err: studio_protocol.ProtocolError.FrameTooLarge { len } }
+    }
+    read_exact(fd, len, false)?
+}
+
+pub fn parse_host_port(addr: str) -> std.sys.SocketAddr fails { NetError } {
+    try {
+        std.sys.SocketAddr.parse(addr)?
+    } catch {
+        _ => fail NetError.InvalidAddress { addr: addr.clone() }
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "studio_net"
+    src: "."
+    caps: [.Net, .Clock, .Random, .Scheduler]
+    test_caps: [.Net, .Clock, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "studio_protocol" },
+    ]
+}

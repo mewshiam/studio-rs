@@ -1,0 +1,144 @@
+// Offline Whisper Large model catalog, dynamic storage path helpers, multipart WAV builder,
+// and whisper-server JSON response parser.
+namespace studio_core
+
+pub const DEFAULT_WHISPER_MODEL_ID: str = "large-v3-turbo-q5_0"
+pub const DEFAULT_WHISPER_DIR: str = "whisper"
+pub const WHISPER_MIRROR_BASE: str = "https://github.com/mewshiam/studio-rs/releases/download/whisper-models"
+pub const WHISPER_HF_BASE: str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main"
+pub const WHISPER_CUDA_MIRROR_URL: str = "https://github.com/mewshiam/studio-rs/releases/download/whisper-models/whisper-runtime-cuda12-x64.zip"
+pub const WHISPER_CUDA_FALLBACK_URL: str = "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-win-cuda-12.4.0-x64.zip"
+pub const WHISPER_CPU_MIRROR_URL: str = "https://github.com/mewshiam/studio-rs/releases/download/whisper-models/whisper-runtime-cpu-x64.zip"
+pub const WHISPER_CPU_FALLBACK_URL: str = "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip"
+
+@derive(Eq, Show)
+pub struct ModelSpec {
+    pub id: str
+    pub label: str
+    pub filename: str
+    pub size_mb: u32
+}
+
+pub fn whisper_catalog() -> Vec<ModelSpec> {
+    [
+        ModelSpec { id: "large-v3-turbo-q5_0", label: "Large v3 Turbo Q5_0 (Fast)", filename: "ggml-large-v3-turbo-q5_0.bin", size_mb: 547u32 },
+        ModelSpec { id: "large-v3-q5_0", label: "Large v3 Q5_0 (Best Persian)", filename: "ggml-large-v3-q5_0.bin", size_mb: 1031u32 },
+        ModelSpec { id: "large-v3-turbo", label: "Large v3 Turbo F16", filename: "ggml-large-v3-turbo.bin", size_mb: 1549u32 },
+        ModelSpec { id: "medium-q5_0", label: "Medium Q5_0 (Balanced)", filename: "ggml-medium-q5_0.bin", size_mb: 514u32 },
+        ModelSpec { id: "small-q5_1", label: "Small Q5_1 (Fast CPU)", filename: "ggml-small-q5_1.bin", size_mb: 181u32 },
+    ]
+}
+
+pub fn find_model_spec(id: str) -> Option<ModelSpec> {
+    for m in whisper_catalog() {
+        if m.id == id {
+            return .Some(ModelSpec {
+                id: m.id.clone(),
+                label: m.label.clone(),
+                filename: m.filename.clone(),
+                size_mb: m.size_mb,
+            })
+        }
+    }
+    .None
+}
+
+pub fn whisper_base_dir(base: str) -> str {
+    let t = base.trim()
+    if t.is_empty() { DEFAULT_WHISPER_DIR } else { t }
+}
+
+pub fn whisper_models_dir(base: str) -> str {
+    std.path.join(whisper_base_dir(base), "models")
+}
+
+pub fn whisper_cuda_dir(base: str) -> str {
+    std.path.join(whisper_base_dir(base), "cuda")
+}
+
+pub fn whisper_cpu_dir(base: str) -> str {
+    std.path.join(whisper_base_dir(base), "cpu")
+}
+
+pub fn whisper_model_path(base: str, filename: str) -> str {
+    std.path.join(whisper_models_dir(base), filename)
+}
+
+pub fn whisper_cuda_exe(base: str) -> str {
+    std.path.join(whisper_cuda_dir(base), "whisper-server.exe")
+}
+
+pub fn whisper_cpu_exe(base: str) -> str {
+    std.path.join(whisper_cpu_dir(base), "whisper-server.exe")
+}
+
+@derive(std.Json)
+priv struct WhisperInferenceJson {
+    text: str = ""
+}
+
+pub fn parse_whisper_json_text(body: str) -> str fails { std.json.Bad } {
+    let parsed = std.json.decode<WhisperInferenceJson>(body)?
+    parsed.text.trim()
+}
+
+pub fn build_multipart_wav_request(
+    wav_bytes: [u8],
+    filename: str,
+    language: str,
+    boundary: str,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(wav_bytes.len() + 512u64)
+    let fields: [(str, str); 3] = [
+        ("language", language.clone()),
+        ("response_format", "json"),
+        ("temperature", "0.0"),
+    ]
+    for f in fields {
+        b.push_str("--${boundary}\r\n")
+        b.push_str("Content-Disposition: form-data; name=\"${f.0}\"\r\n\r\n")
+        b.push_str(f.1)
+        b.push_str("\r\n")
+    }
+    b.push_str("--${boundary}\r\n")
+    b.push_str("Content-Disposition: form-data; name=\"file\"; filename=\"${filename}\"\r\nContent-Type: audio/wav\r\n\r\n")
+    b.push_bytes(wav_bytes)
+    b.push_str("\r\n--${boundary}--\r\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn list_model_info(base_dir: str) -> Vec<studio_protocol.WhisperModelInfo> needs { std.sys.Fs } {
+    let out: Vec<studio_protocol.WhisperModelInfo> = []
+    for spec in whisper_catalog() {
+        let p = whisper_model_path(base_dir, spec.filename)
+        out.push(studio_protocol.WhisperModelInfo {
+            id: spec.id.clone(),
+            label: spec.label.clone(),
+            filename: spec.filename.clone(),
+            size_mb: spec.size_mb,
+            installed: try { std.sys.Fs.exists(p)? } catch { _ => false },
+        })
+    }
+    out
+}
+
+pub fn extract_runtime_zip(zip_path: str, target_dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let raw = std.sys.Fs.read(zip_path)?
+    let arch = zip.Archive.from_bytes(raw)?
+    let opts = zip.Options.default()
+    let count: u64 = 0u64
+    std.sys.Fs.make_dir_all(target_dir)?
+    for e in arch.entries() {
+        let norm = e.path.replace("\\", "/")
+        if norm.ends_with("/") || norm.contains("..") {
+            continue
+        }
+        let parts = norm.split("/")
+        let fname = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { norm.clone() }
+        if fname.is_empty() { continue }
+        let data = arch.bytes(e.path, opts)?
+        std.sys.Fs.write(std.path.join(target_dir, fname), data)?
+        count += 1u64
+    }
+    count
+}

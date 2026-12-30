@@ -2,6 +2,16 @@
 
 All notable changes to `studio-rs` are documented in this file.
 
+## [0.6.0-blood.1] - 2026-12-30
+
+### Changed
+- **Full Rewrite in Blood (`v0.0.28`) + C23 Win32/COM FFI** (on branch `blood`, published as a **prerelease** while `main` and `v0.5.0` remain the stable Rust release):
+  - Replaced the 7 Rust crates with 7 capability-checked Blood packages (`studio_protocol`, `studio_core`, `studio_net`, `studio_win`, `studio_ui`, `studio_node`, `operator_desk`) managed by `workspace.blood` and `package.lock`.
+  - **`pkgs/studio_win`:** Pure-C23 Win32/COM FFI layer covering Media Foundation capture (`NV12`/`RGB32` + 1080p60 test pattern), dual-output WASAPI audio (User 1 direct + capture-only Studio Monitor w/ duplicate-output deduplication + one-way Talkback w/ 5 ms click-free gate & ducking + dedicated Hot Record input), dual Media Foundation `IMFSinkWriter` H.264/AAC MP4 + 16 kHz mono WAV recorders, D3D11 compositor with BT.709 limited-range NV12 HLSL shader (`255/224` chroma scale + 4-tap RGSS downscale) + GDI/Uniscribe Persian RTL overlay rasterizer + Display 2 borderless clean projector (never zoomed, `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`), global hotkeys (`F8`/`F9`/`F10`) + system-wide `WH_MOUSE_LL` Display 2 Cursor Shield (with 16 ms UIPI fallback), `PrintWindow` window capture, Win32 clipboard (text & DIB RGBA), proxy-aware WinHTTP downloads (`NO_PROXY` for localhost Whisper), `CREATE_NO_WINDOW` hidden process launcher, and native folder/file pickers (`SHBrowseForFolderW` / `GetOpenFileNameW`). Includes a cross-platform Linux/macOS C23 stub (`studio_win_stub.c`) so tests and builds run off-Windows.
+  - **`pkgs/studio_ui` (`caps: []`):** Full native Blood `pkg/ui` interface with pure-Blood Persian/Arabic RTL contextual shaping & BiDi reordering (`rtl.blood`), 100%–500% zoom/pan monitor (`ExternalSlot { raw: 1 }`), locked-layer hit-test/edit/delete protection, per-section audio routing & duplicate warning, dual recording controls, Whisper Large controls & transcript actions, clean screenshot history (`ExternalSlot { raw: 2 }`), and Settings modal (custom storage paths + in-app updater).
+  - **`pkgs/studio_core`, `pkgs/studio_protocol`, `pkgs/studio_net`:** Full `v0.5.0` binary framing protocol, BT.709 NV12 color math, audio DSP invariants, PNG/JPEG encoding (`image`), ZIP extraction (`zip`), SemVer prerelease comparison (`semver`), JSON configs, multi-client TCP server, and auto-reconnecting operator client with linear thread/handle ownership.
+  - **Windows CI & Prerelease Pipeline:** `.github/workflows/build.yml` installs Blood `v0.0.28` alongside MSVC x64 and LLVM `clang`/`lld-link`, runs `blood test`, packages `studio-rs-blood-windows-x64.zip` (`studio-node.exe`, `operator-desk.exe`, `README.md`), and publishes prerelease tags with `prerelease: true` so `v0.5.0` remains **Latest**.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added

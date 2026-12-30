@@ -1,0 +1,130 @@
+// Persistent JSON configuration for studio_node (config.json) and operator_desk (operator_config.json).
+namespace studio_core
+
+@derive(std.Json, Eq, Show)
+pub struct HotkeyJson {
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    pub key: str = ""
+}
+
+pub fn hotkey_to_json(opt: Option<studio_protocol.HotkeyBinding>) -> Option<HotkeyJson> {
+    match opt {
+        .Some(b) => .Some(HotkeyJson { ctrl: b.ctrl, alt: b.alt, shift: b.shift, key: b.key.clone() }),
+        .None => .None,
+    }
+}
+
+pub fn hotkey_from_json(opt: Option<HotkeyJson>) -> Option<studio_protocol.HotkeyBinding> {
+    match opt {
+        .Some(b) => .Some(studio_protocol.HotkeyBinding { ctrl: b.ctrl, alt: b.alt, shift: b.shift, key: b.key.clone() }),
+        .None => .None,
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StoragePathsJson {
+    pub recordings_dir: str = "recordings"
+    pub screenshots_dir: str = "screenshots"
+    pub whisper_dir: str = "whisper"
+}
+
+pub fn paths_to_json(p: studio_protocol.StoragePaths) -> StoragePathsJson {
+    let n = studio_protocol.StoragePaths.normalized(p)
+    StoragePathsJson {
+        recordings_dir: n.recordings_dir,
+        screenshots_dir: n.screenshots_dir,
+        whisper_dir: n.whisper_dir,
+    }
+}
+
+pub fn paths_from_json(p: StoragePathsJson) -> studio_protocol.StoragePaths {
+    studio_protocol.StoragePaths.normalized(studio_protocol.StoragePaths {
+        recordings_dir: p.recordings_dir.clone(),
+        screenshots_dir: p.screenshots_dir.clone(),
+        whisper_dir: p.whisper_dir.clone(),
+    })
+}
+
+@derive(std.Json)
+pub struct NodeConfig {
+    pub port: u16 = 9420u16
+    pub token: str = "studio-default"
+    pub auto_projector: bool = false
+    pub preferred_projector_monitor: Option<u64> = .None
+    pub clean_feed_hotkey: Option<HotkeyJson> = .Some(HotkeyJson { key: "F9" })
+    pub talkback_hotkey: Option<HotkeyJson> = .Some(HotkeyJson { key: "F8" })
+    pub hot_record_hotkey: Option<HotkeyJson> = .Some(HotkeyJson { key: "F10" })
+    pub audio_input: Option<str> = .None
+    pub audio_output: Option<str> = .None
+    pub audio_passthrough: bool = false
+    pub audio_gain: f32 = 1.0
+    pub monitor_output: Option<str> = .None
+    pub monitor_enabled: bool = false
+    pub monitor_gain: f32 = 1.0
+    pub talkback_input: Option<str> = .None
+    pub talkback_output: Option<str> = .None
+    pub talkback_push_to_talk: bool = false
+    pub talkback_gain: f32 = 1.0
+    pub talkback_ducking: f32 = 0.5
+    pub record_audio_input: Option<str> = .None
+    pub hide_cursor_on_display2: bool = false
+    pub auto_full_record: bool = false
+    pub storage_paths: StoragePathsJson = StoragePathsJson {}
+    pub whisper_model_id: str = "large-v3-turbo-q5_0"
+    pub whisper_custom_model_path: Option<str> = .None
+    pub whisper_language: str = "fa"
+    pub whisper_use_cuda: bool = true
+    pub whisper_auto_transcribe: bool = true
+}
+
+pub fn NodeConfig.default_with_random_token() -> NodeConfig needs { std.sys.Random } {
+    let hex = try {
+        let bytes = std.sys.Random.bytes(4u64)?
+        std.enc.hex_str(bytes)
+    } catch { _ => "a1b2c3d4" }
+    NodeConfig { token: "studio-${hex}" }
+}
+
+pub fn NodeConfig.load_or_create(path: str) -> NodeConfig needs { std.sys.Fs, std.sys.Random } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if exists {
+        let loaded = try {
+            let text = std.sys.Fs.read_text(path)?
+            let cfg = std.json.decode<NodeConfig>(text)?
+            cfg.storage_paths = paths_to_json(paths_from_json(cfg.storage_paths))
+            cfg
+        } catch { _ => NodeConfig.default_with_random_token() }
+        return loaded
+    }
+    let cfg = NodeConfig.default_with_random_token()
+    let _ = try { cfg.save(path)? } catch { _ => () }
+    cfg
+}
+
+pub fn NodeConfig.save(cfg: NodeConfig, path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode<NodeConfig>(cfg)
+    std.sys.write_text(path, text)?
+}
+
+@derive(std.Json)
+pub struct OperatorConfig {
+    pub server_addr: str = "127.0.0.1:9420"
+    pub token: str = ""
+    pub clean_feed_hotkey: Option<HotkeyJson> = .Some(HotkeyJson { key: "F9" })
+    pub talkback_hotkey: Option<HotkeyJson> = .None
+    pub hot_record_hotkey: Option<HotkeyJson> = .None
+}
+
+pub fn OperatorConfig.load(path: str) -> OperatorConfig needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        std.json.decode<OperatorConfig>(text)?
+    } catch { _ => OperatorConfig {} }
+}
+
+pub fn OperatorConfig.save(cfg: OperatorConfig, path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode<OperatorConfig>(cfg)
+    std.sys.write_text(path, text)?
+}

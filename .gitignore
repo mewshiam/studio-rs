@@ -10,3 +10,7 @@ Thumbs.db
 /screenshots/
 *.exe.old
 /.update_staging/
+/.blood/
+/dist/
+*.exe
+studio-rs-blood-windows-x64.zip

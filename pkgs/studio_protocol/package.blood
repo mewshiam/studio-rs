@@ -1,0 +1,5 @@
+Package {
+    name: "studio_protocol"
+    src: "."
+    caps: []
+}

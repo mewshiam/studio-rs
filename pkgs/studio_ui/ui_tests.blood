@@ -1,0 +1,128 @@
+namespace studio_ui
+
+test "rtl latin passthrough" {
+    let s = "Studio Live 1080p60"
+    assert !contains_rtl(s)
+    assert shape_rtl_visual(s) == s
+}
+
+test "rtl salam joins and reorders" {
+    let out = shape_rtl_visual("سلام")
+    let exp = ""
+    exp.push_scalar(0xFEE1u32) // م isolated
+    exp.push_scalar(0xFEFCu32) // لا final
+    exp.push_scalar(0xFEB3u32) // س initial
+    assert out == exp
+}
+
+test "rtl persian specific letters join correctly" {
+    let out = shape_rtl_visual("پچژگکی")
+    let exp = ""
+    exp.push_scalar(0xFBFDu32) // ی final
+    exp.push_scalar(0xFB91u32) // ک medial
+    exp.push_scalar(0xFB94u32) // گ initial
+    exp.push_scalar(0xFB8Bu32) // ژ final
+    exp.push_scalar(0xFB7Du32) // چ medial
+    exp.push_scalar(0xFB58u32) // پ initial
+    assert out == exp
+}
+
+test "rtl zwnj breaks join and is removed" {
+    let out = shape_rtl_visual("می‌خواهم")
+    assert !out.contains("\u{200C}")
+    let exp = ""
+    exp.push_scalar(0xFEE2u32) // م final
+    exp.push_scalar(0xFEEBu32) // ه initial
+    exp.push_scalar(0xFE8Du32) // ا isolated
+    exp.push_scalar(0xFEEEu32) // و final
+    exp.push_scalar(0xFEA7u32) // خ initial
+    exp.push_scalar(0xFBFDu32) // ی final
+    exp.push_scalar(0xFEE3u32) // م initial
+    assert out == exp
+}
+
+test "rtl lam alef ligature variants" {
+    let a = ""
+    a.push_scalar(0xFEFBu32)
+    assert shape_rtl_visual("لا") == a
+    let b = ""
+    b.push_scalar(0xFEF5u32)
+    assert shape_rtl_visual("لآ") == b
+    let c = ""
+    c.push_scalar(0xFEF7u32)
+    assert shape_rtl_visual("لأ") == c
+    let d = ""
+    d.push_scalar(0xFEF9u32)
+    assert shape_rtl_visual("لإ") == d
+}
+
+test "rtl mixed persian digits and english" {
+    let out = shape_rtl_visual("استودیو 123 Live")
+    assert out.contains("123")
+    assert out.contains("Live")
+    let live_pos = try { out.find("Live")? } catch { _ => 999u64 }
+    let num_pos = try { out.find("123")? } catch { _ => 999u64 }
+    let alef_s = ""
+    alef_s.push_scalar(0xFE8Du32)
+    let alef_pos = try { out.find(alef_s)? } catch { _ => 0u64 }
+    assert live_pos < num_pos && num_pos < alef_pos
+}
+
+test "rtl multiline preserves newlines" {
+    let out = shape_rtl_visual("سلام\nLive")
+    let parts = out.split("\n")
+    assert parts.len() == 2u64
+    let exp = ""
+    exp.push_scalar(0xFEE1u32)
+    exp.push_scalar(0xFEFCu32)
+    exp.push_scalar(0xFEB3u32)
+    assert parts[0] == exp
+    assert parts[1] == "Live"
+}
+
+test "rtl brackets mirror" {
+    let out = shape_rtl_visual("سلام (تست)")
+    assert out.contains("(") && out.contains(")")
+}
+
+test "canvas zoom clamp and locked overlay protection" {
+    let v = MonitorViewState.new()
+    assert !v.is_zoomed()
+    v.zoom_by(10.0)
+    assert v.zoom == 5.0
+    v.pan_x = 0.0
+    v.clamp_pan()
+    assert v.pan_x >= 0.099
+    v.reset()
+    assert v.zoom == 1.0 && v.pan_x == 0.5
+
+    let id_bot = std.Uuid.v7_from(1u64, 0u64, 0u64)
+    let id_top = std.Uuid.v7_from(2u64, 0u64, 0u64)
+    let bot = studio_protocol.OverlaySpec {
+        id: id_bot, name: "Bottom",
+        kind: .Image { name: "b", width: 10u32, height: 10u32 },
+        transform: studio_protocol.OverlayTransform { x: 0.1, y: 0.1, width: 0.5, height: 0.5, z_index: 1i32, visible: true, locked: false },
+    }
+    let top_locked = studio_protocol.OverlaySpec {
+        id: id_top, name: "Top Locked",
+        kind: .Image { name: "t", width: 10u32, height: 10u32 },
+        transform: studio_protocol.OverlayTransform { x: 0.1, y: 0.1, width: 0.5, height: 0.5, z_index: 10i32, visible: true, locked: true },
+    }
+    let top_tr = top_locked.transform
+    let ovs = [bot, top_locked]
+    // Unlocked underneath beats locked on top
+    assert hit_test_overlay(ovs[0..2], 0.2, 0.2) == .Some(id_bot)
+    let moved = move_overlay_clamped(top_tr, 0.2, 0.2)
+    assert moved.x == 0.1 && moved.y == 0.1
+    let resized = resize_overlay_clamped(top_tr, 0.2, 0.2)
+    assert resized.width == 0.5 && resized.height == 0.5
+}
+
+test "studio ui smoke render builds view" {
+    let props = StudioUiProps {}
+    let sc = ui.Scene.open<UiAction>(512u64, 1440.0, 860.0)
+    let sh = ui.FakeShell {}
+    let txt = ui.OutlineText {}
+    let _ = sc.step_with(props, mut sh, txt, draw_studio_ui)
+    assert sc.node_count() > 10u64
+}

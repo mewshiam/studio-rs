@@ -1,0 +1,108 @@
+// Studio monitor zoom/pan math, overlay hit-testing (deprioritizing locked layers),
+// and safe transform edits that respect OverlayTransform.locked.
+namespace studio_ui
+
+@derive(Copy, Eq, Show)
+pub struct MonitorViewState {
+    pub zoom: f32 = 1.0
+    pub pan_x: f32 = 0.5
+    pub pan_y: f32 = 0.5
+}
+
+pub fn MonitorViewState.new() -> MonitorViewState {
+    MonitorViewState {}
+}
+
+pub fn MonitorViewState.is_zoomed(v: MonitorViewState) -> bool {
+    v.zoom > 1.001
+}
+
+pub fn MonitorViewState.clamp_pan(mut v: MonitorViewState) {
+    let z = studio_protocol.clamp_f32(v.zoom, 1.0, 5.0)
+    v.zoom = z
+    let half = 0.5 / z
+    v.pan_x = studio_protocol.clamp_f32(v.pan_x, half, 1.0 - half)
+    v.pan_y = studio_protocol.clamp_f32(v.pan_y, half, 1.0 - half)
+}
+
+pub fn MonitorViewState.reset(mut v: MonitorViewState) {
+    v.zoom = 1.0
+    v.pan_x = 0.5
+    v.pan_y = 0.5
+}
+
+pub fn MonitorViewState.zoom_by(mut v: MonitorViewState, delta: f32) {
+    v.zoom = studio_protocol.clamp_f32(v.zoom + delta, 1.0, 5.0)
+    v.clamp_pan()
+}
+
+pub fn MonitorViewState.zoom_at(mut v: MonitorViewState, anchor_nx: f32, anchor_ny: f32, factor: f32) {
+    let old_z = studio_protocol.clamp_f32(v.zoom, 1.0, 5.0)
+    let new_z = studio_protocol.clamp_f32(old_z * factor, 1.0, 5.0)
+    let old_half = 0.5 / old_z
+    let u0 = v.pan_x - old_half
+    let v0 = v.pan_y - old_half
+    let target_x = u0 + anchor_nx / old_z
+    let target_y = v0 + anchor_ny / old_z
+    v.zoom = new_z
+    v.pan_x = target_x - (anchor_nx - 0.5) / new_z
+    v.pan_y = target_y - (anchor_ny - 0.5) / new_z
+    v.clamp_pan()
+}
+
+pub fn MonitorViewState.zoom_percent(v: MonitorViewState) -> i64 {
+    (v.zoom * 100.0 + 0.5).to_i64()
+}
+
+/// Returns the topmost visible overlay covering normalized point (nx, ny).
+/// Unlocked layers are preferred over locked layers underneath the same point.
+pub fn hit_test_overlay(overlays: [studio_protocol.OverlaySpec], nx: f32, ny: f32) -> Option<std.Uuid> {
+    let found_unlocked = false
+    let best_u_z = -2147483648i32
+    let best_u_id = std.Uuid.nil()
+
+    let found_locked = false
+    let best_l_z = -2147483648i32
+    let best_l_id = std.Uuid.nil()
+
+    for ov in overlays {
+        let t = ov.transform
+        if !t.visible { continue }
+        if nx >= t.x && nx <= t.x + t.width && ny >= t.y && ny <= t.y + t.height {
+            if !t.locked {
+                if !found_unlocked || t.z_index >= best_u_z {
+                    found_unlocked = true
+                    best_u_z = t.z_index
+                    best_u_id = ov.id
+                }
+            } else {
+                if !found_locked || t.z_index >= best_l_z {
+                    found_locked = true
+                    best_l_z = t.z_index
+                    best_l_id = ov.id
+                }
+            }
+        }
+    }
+    if found_unlocked { return .Some(best_u_id) }
+    if found_locked { return .Some(best_l_id) }
+    .None
+}
+
+pub fn move_overlay_clamped(t: studio_protocol.OverlayTransform, dx: f32, dy: f32) -> studio_protocol.OverlayTransform {
+    if t.locked { return t }
+    studio_protocol.OverlayTransform.clamped(studio_protocol.OverlayTransform {
+        x: t.x + dx,
+        y: t.y + dy,
+        ..t
+    })
+}
+
+pub fn resize_overlay_clamped(t: studio_protocol.OverlayTransform, dw: f32, dh: f32) -> studio_protocol.OverlayTransform {
+    if t.locked { return t }
+    studio_protocol.OverlayTransform.clamped(studio_protocol.OverlayTransform {
+        width: t.width + dw,
+        height: t.height + dh,
+        ..t
+    })
+}

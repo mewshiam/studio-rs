@@ -1,0 +1,133 @@
+namespace studio_protocol
+
+test "hotkey binding labels and vk codes" {
+    let f9 = HotkeyBinding.clean_feed_default()
+    assert f9.display_label() == "F9"
+    assert f9.to_win32_vk() is .Some(0x78u32)
+
+    let f8 = HotkeyBinding.talkback_default()
+    assert f8.display_label() == "F8"
+    assert f8.to_win32_vk() is .Some(0x77u32)
+
+    let f10 = HotkeyBinding.record_default()
+    assert f10.display_label() == "F10"
+    assert f10.to_win32_vk() is .Some(0x79u32)
+
+    let combo = HotkeyBinding { ctrl: true, alt: true, shift: false, key: "k" }
+    assert combo.display_label() == "Ctrl+Alt+k"
+    assert combo.to_win32_vk() is .Some(0x4Bu32)
+}
+
+test "transform clamps bounds" {
+    let t = OverlayTransform {
+        x: -2.0, y: 5.0, width: 0.001, height: 9.0,
+        crop: [-1.0, 0.9, 0.25, 0.6], opacity: 2.0, z_index: 5,
+        visible: true, show_on_projector: false, locked: true,
+    }
+    let c = OverlayTransform.clamped(t)
+    assert c.x == -0.5
+    assert c.y == 0.98
+    assert c.width == 0.02
+    assert c.height == 1.5
+    assert c.crop[0] == 0.0
+    assert c.crop[1] == 0.49
+    assert c.crop[2] == 0.25
+    assert c.crop[3] == 0.49
+    assert c.opacity == 1.0
+    assert c.locked
+}
+
+test "storage paths normalize blanks" {
+    let p = StoragePaths.normalized(StoragePaths {
+        recordings_dir: "   ",
+        screenshots_dir: " D:\\Shots ",
+        whisper_dir: "",
+    })
+    assert p.recordings_dir == "recordings"
+    assert p.screenshots_dir == "D:\\Shots"
+    assert p.whisper_dir == "whisper"
+}
+
+test "client messages roundtrip" {
+    let id = std.Uuid { hi: 123u64, lo: 456u64 }
+    let audio_msg = ClientMessage.SetAudioConfig {
+        input: .Some("GameLink U3"),
+        output: .Some("User 1 HP"),
+        passthrough: true,
+        gain: 1.25,
+        muted: false,
+        monitor_output: .Some("Studio Speakers"),
+        monitor_enabled: true,
+        monitor_gain: 0.85,
+        monitor_muted: false,
+    }
+    let enc = encode_client_payload(audio_msg)?
+    let dec = decode_client_payload(enc)?
+    assert dec is .SetAudioConfig { passthrough: true, monitor_enabled: true, .. }
+
+    let shot_msg = ClientMessage.RequestScreenshotData { id, copy_to_clipboard: true }
+    let enc2 = encode_client_payload(shot_msg)?
+    let dec2 = decode_client_payload(enc2)?
+    assert dec2 is .RequestScreenshotData { copy_to_clipboard: true, .. }
+
+    let ov = OverlaySpec {
+        id,
+        name: "Caption",
+        kind: .Text {
+            content: "سلام دنیا",
+            font_size: 32.0,
+            text_color: [255u8, 255u8, 255u8, 255u8],
+            bg_color: [0u8, 0u8, 0u8, 200u8],
+            padding: 12.0,
+            align: .Auto,
+        },
+        transform: OverlayTransform { locked: true },
+    }
+    let enc3 = encode_client_payload(.UpsertOverlay { spec: ov })?
+    let dec3 = decode_client_payload(enc3)?
+    assert dec3 is .UpsertOverlay { spec } && spec.name == "Caption" && spec.transform.locked
+
+    let paths_msg = ClientMessage.SetStoragePaths { paths: StoragePaths { recordings_dir: "E:\\Rec", screenshots_dir: "E:\\Shot", whisper_dir: "E:\\Whisper" } }
+    let dec4 = decode_client_payload(encode_client_payload(paths_msg)?)?
+    assert dec4 is .SetStoragePaths { paths } && paths.recordings_dir == "E:\\Rec"
+
+    let full_dec = decode_client_payload(encode_client_payload(.ToggleFullRecord)?)?
+    assert full_dec is .ToggleFullRecord
+}
+
+test "server messages roundtrip" {
+    let snap = NodeStateSnapshot {
+        active_video_device: TEST_PATTERN_DEVICE_ID,
+        audio_passthrough: true,
+        monitor_enabled: true,
+        talkback_output: .Some("HP"),
+        record_audio_input: .Some("Cap"),
+        storage_paths: StoragePaths { recordings_dir: "rec", screenshots_dir: "shot", whisper_dir: "wh" },
+        screenshots: [ScreenshotEntry {
+            id: std.Uuid { hi: 7u64, lo: 8u64 },
+            timestamp_label: "2026-12-30 12:00:00",
+            filename: "shot_1.png",
+            file_path: "shot/shot_1.png",
+            width: 1920u32,
+            height: 1080u32,
+        }],
+    }
+    let enc = encode_server_payload(.StateSnapshot { state: snap })?
+    let dec = decode_server_payload(enc)?
+    assert dec is .StateSnapshot { state } && state.active_video_device == TEST_PATTERN_DEVICE_ID && state.screenshots.len() == 1
+
+    let sd = ServerMessage.ScreenshotData {
+        entry: ScreenshotEntry {
+            id: std.Uuid { hi: 9u64, lo: 10u64 },
+            timestamp_label: "t",
+            filename: "s.png",
+            file_path: "p/s.png",
+            width: 640u32,
+            height: 360u32,
+        },
+        png_bytes: [137u8, 80u8, 78u8, 71u8],
+        copy_to_clipboard: true,
+    }
+    let dec2 = decode_server_payload(encode_server_payload(sd)?)?
+    assert dec2 is .ScreenshotData { copy_to_clipboard: true, png_bytes, .. } && png_bytes.len() == 4
+}

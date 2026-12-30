@@ -1,0 +1,16 @@
+Package {
+    name: "studio_node"
+    entry: "studio_node.main"
+    src: "."
+    caps: [.Fs, .Clock, .Random, .Process, .Env, .Net, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "studio_protocol" },
+        Dep { name: "studio_core", caps: [.Fs, .Clock, .Random, .Process, .Env, .Net, .Scheduler] },
+        Dep { name: "studio_net", caps: [.Net, .Clock, .Random, .Scheduler] },
+        Dep { name: "studio_win", allow_ffi: true, caps: [.Fs, .Clock, .Random, .Process, .Env, .Net, .Scheduler] },
+        Dep { name: "studio_ui", allow_ffi: true },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "image", source: .Blood },
+    ]
+}

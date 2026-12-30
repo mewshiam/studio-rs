@@ -1,0 +1,580 @@
+// System 3 remote controller (operator_desk) in pure Blood + studio_win C23 FFI.
+namespace operator_desk
+
+priv const OP_CONFIG_PATH: str = "operator_config.json"
+
+priv struct OpBgShared {
+    upd_status: str = "Up to date"
+    upd_avail_ver: Option<str> = .None
+    upd_notes: str = ""
+    upd_url: str = ""
+    upd_size: u64 = 0u64
+    upd_busy: bool = false
+    upd_ready: bool = false
+    upd_prog: f32 = 0.0
+}
+
+priv struct OpAppState {
+    props: studio_ui.StudioUiProps = studio_ui.StudioUiProps {}
+    pending_actions: Vec<studio_ui.UiAction> = []
+    cfg: studio_core.OperatorConfig = studio_core.OperatorConfig {}
+}
+
+priv fn shell_fn(_s: OpAppState, mut sh: ui.app.Shell<ui.app.Main, studio_ui.UiAction>) {
+    sh.window(ui.app.MAIN, "Operator Desk — Blood", 1440.0, 860.0)
+    sh.frame()
+}
+
+priv fn draw_fn(_w: ui.app.Main, s: OpAppState, mut v: ui.View<studio_ui.UiAction>) {
+    studio_ui.draw_studio_ui(s.props, mut v)
+}
+
+priv fn update_fn(mut s: OpAppState, move msg: studio_ui.UiAction, mut _cmds: ui.Cmds<studio_ui.UiAction>) {
+    s.pending_actions.push(move msg)
+}
+
+priv fn clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn split_host_port(addr: str) -> (str, str) {
+    match try { addr.rfind(":")? } catch { _ => 0u64 } {
+        0u64 => (addr.clone(), "9420"),
+        ix => (addr[0..ix].clone(), addr[ix + 1u64..addr.len()].clone()),
+    }
+}
+
+priv fn find_overlay_idx(ovs: [studio_protocol.OverlaySpec], id: std.Uuid) -> Option<u64> {
+    let i = 0u64
+    while i < ovs.len() {
+        if ovs[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn save_op_cfg(mut st: OpAppState) needs { std.sys.Fs } {
+    st.cfg.server_addr = "${st.props.conn_host}:${st.props.conn_port}"
+    st.cfg.token = st.props.conn_token.clone()
+    try { studio_core.OperatorConfig.save(st.cfg, OP_CONFIG_PATH)? } catch { _ => () }
+}
+
+priv fn spawn_update_check(
+    bg: view std.sync.Shared<std.sync.Mutex<OpBgShared>>,
+    mut workers: Vec<std.sys.Thread<()>>,
+    silent: bool,
+) needs { std.sys.Threads, studio_win.StudioWinFfi } {
+    let bg_c = std.sync.Shared.share(bg)
+    let res = std.sys.Thread.spawn((move bg_c, silent), { move packed =>
+        let (sh, is_silent) = move packed
+        let skip = false
+        std.sync.Shared.with_mutex(sh) { mut g =>
+            if g.upd_busy { skip = true }
+            else {
+                g.upd_busy = true
+                g.upd_status = "Checking for updates…"
+            }
+        }
+        if skip {
+            std.sync.Shared.release_mutex(move sh)
+            return
+        }
+        let resp = studio_win.http_get(studio_core.RELEASES_LATEST_API, 1048576u64)
+        let txt = try { std.text.from_utf8(resp.body)? } catch { _ => "" }
+        std.sync.Shared.with_mutex(sh) { mut g =>
+            g.upd_busy = false
+            if resp.status >= 200u32 && resp.status < 300u32 && !txt.is_empty() {
+                let parsed = try { studio_core.parse_github_release_json(studio_core.CURRENT_VERSION, txt)? } catch { _ => .None }
+                match parsed {
+                    .Some(info) => {
+                        g.upd_avail_ver = .Some(info.version.clone())
+                        g.upd_notes = info.release_notes
+                        g.upd_url = info.download_url
+                        g.upd_size = info.asset_size_bytes
+                        g.upd_status = "Update available: v${info.version}"
+                    },
+                    .None => {
+                        g.upd_avail_ver = .None
+                        g.upd_status = "Up to date (v${studio_core.CURRENT_VERSION})"
+                    },
+                }
+            } else {
+                g.upd_status = if is_silent { "Idle" } else { "Update check failed (HTTP ${resp.status})" }
+            }
+        }
+        std.sync.Shared.release_mutex(move sh)
+    })
+    match move res {
+        .Ok(th) => workers.push_linear(move th),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let (sh_err, _) = move arg
+            std.sync.Shared.release_mutex(move sh_err)
+        },
+    }
+}
+
+priv fn spawn_update_install(
+    bg: view std.sync.Shared<std.sync.Mutex<OpBgShared>>,
+    mut workers: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Threads, std.sys.Fs, studio_win.StudioWinFfi } {
+    let url = ""
+    let sz = 0u64
+    let skip = false
+    std.sync.Shared.with_mutex(bg) { mut g =>
+        if g.upd_busy || g.upd_url.is_empty() { skip = true }
+        else {
+            url = g.upd_url.clone()
+            sz = g.upd_size
+            g.upd_busy = true
+            g.upd_prog = 0.0
+            g.upd_status = "Downloading update…"
+        }
+    }
+    if skip { return }
+    let edir = studio_win.exe_dir()
+    let bg_c = std.sync.Shared.share(bg)
+    let res = std.sys.Thread.spawn((move bg_c, url, sz, edir), { move packed =>
+        let (sh, dl_url, expected, ed) = packed
+        let staging = "${ed}/.update_staging"
+        let zip_path = "${staging}/update.zip"
+        try { std.sys.Fs.make_dir_all(staging)? } catch { _ => () }
+        if !studio_win.http_download_file(dl_url, zip_path, expected) {
+            std.sync.Shared.with_mutex(sh) { mut g =>
+                g.upd_busy = false
+                g.upd_status = "Download failed"
+            }
+            std.sync.Shared.release_mutex(move sh)
+            return
+        }
+        let zbytes = try { std.sys.Fs.read(zip_path)? } catch { _ => [] }
+        let _ = try { studio_core.extract_release_zip(zbytes.view_of(), staging)? } catch { _ => [] }
+        let ok = studio_win.replace_exe_and_readme(staging)
+        std.sync.Shared.with_mutex(sh) { mut g =>
+            g.upd_busy = false
+            g.upd_prog = 1.0
+            g.upd_ready = ok
+            g.upd_status = if ok { "Ready to restart!" } else { "Failed to replace executable" }
+        }
+        std.sync.Shared.release_mutex(move sh)
+    })
+    match move res {
+        .Ok(th) => workers.push_linear(move th),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = err
+            let (sh, _, _, _) = arg
+            std.sync.Shared.release_mutex(move sh)
+        },
+    }
+}
+
+priv fn send_audio_cfg(client: view Option<studio_net.OperatorClient>, sn: studio_protocol.NodeStateSnapshot) {
+    if client is .Some(c) {
+        c.send(.SetAudioConfig {
+            input: clone_opt_str(sn.active_audio_input),
+            output: clone_opt_str(sn.active_audio_output),
+            passthrough: sn.audio_passthrough,
+            gain: sn.audio_gain,
+            muted: sn.audio_muted,
+            monitor_output: clone_opt_str(sn.monitor_output),
+            monitor_enabled: sn.monitor_enabled,
+            monitor_gain: sn.monitor_gain,
+            monitor_muted: sn.monitor_muted,
+        })
+    }
+}
+
+priv fn send_tb_cfg(client: view Option<studio_net.OperatorClient>, sn: studio_protocol.NodeStateSnapshot) {
+    if client is .Some(c) {
+        c.send(.SetTalkbackConfig {
+            input: clone_opt_str(sn.talkback_input),
+            output: clone_opt_str(sn.talkback_output),
+            enabled: sn.talkback_enabled,
+            push_to_talk: sn.talkback_push_to_talk,
+            gain: sn.talkback_gain,
+            ducking: sn.talkback_ducking,
+        })
+    }
+}
+
+priv fn send_proj_cfg(client: view Option<studio_net.OperatorClient>, sn: studio_protocol.NodeStateSnapshot) {
+    if client is .Some(c) {
+        c.send(.SetProjector {
+            enabled: sn.projector_enabled,
+            monitor_index: sn.projector_monitor_index,
+            topmost: sn.projector_topmost,
+            confine_cursor_to_primary: sn.confine_cursor_to_primary,
+        })
+    }
+}
+
+priv fn send_whisper_cfg(client: view Option<studio_net.OperatorClient>, hr: studio_protocol.HotRecordState) {
+    if client is .Some(c) {
+        c.send(.SetWhisperConfig {
+            model_id: hr.selected_model_id.clone(),
+            custom_model_path: clone_opt_str(hr.custom_model_path),
+            language: hr.whisper_language.clone(),
+            use_cuda: hr.whisper_use_cuda,
+            auto_transcribe: hr.auto_transcribe,
+        })
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, ui.WindowHost, studio_win.StudioWinFfi } {
+        let _ = studio_win.init()
+        studio_core.cleanup_old_update_backups(studio_win.exe_dir())
+
+        let cfg = studio_core.OperatorConfig.load(OP_CONFIG_PATH)
+        let (h, p) = split_host_port(cfg.server_addr)
+
+        let st = OpAppState {
+            props: studio_ui.StudioUiProps {
+                is_operator: true,
+                app_version: studio_core.CURRENT_VERSION,
+                conn_host: h,
+                conn_port: p,
+                conn_token: cfg.token.clone(),
+            },
+            cfg,
+        }
+
+        let client: Option<studio_net.OperatorClient> = .None
+        defer {
+            if move client is .Some(c) { c.disconnect() }
+        }
+        let bg = std.sync.Shared.new_mutex(OpBgShared {})
+        defer std.sync.Shared.release_mutex(move bg)
+        let workers: Vec<std.sys.Thread<()>> = std.Vec.new_linear()
+        defer workers.drain_with { move th => let _ = th.join() }
+        spawn_update_check(bg, mut workers, true)
+
+        let r = ui.app.Runner.open<ui.app.Main, studio_ui.UiAction>()
+        defer r.close()
+        r.set_idle_wait_ms(16u64)
+
+        let last_preview_seq = 0u64
+
+        while r.next(mut st, shell_fn, draw_fn, update_fn) {
+            // 1. Poll network state, JPEG preview, and events
+            if client is .Some(c) {
+                st.props.connected = match c.status() { .Connected => true, _ => false }
+                st.props.rtt_ms = c.rtt_ms().to_u32()
+                if c.take_latest_state() is .Some(sn) {
+                    st.props.dup_audio_warning = sn.audio_passthrough && sn.monitor_enabled &&
+                        studio_core.outputs_resolve_same(sn.active_audio_output, sn.monitor_output, sn.audio_outputs.view_of())
+                    st.props.snapshot = sn
+                }
+                if c.take_preview_if_newer(last_preview_seq) is .Some((seq, _pw, _ph, jpg)) {
+                    last_preview_seq = seq
+                    let dec = try { image.decode(jpg.view_of(), image.Caps.default())? } catch { _ => image.Image { w: 0u32, h: 0u32, pixels: [] } }
+                    if dec.w > 0u32 && dec.h > 0u32 {
+                        let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                            let _ = sh.upload_external(studio_ui.MONITOR_SLOT, dec.pixels.view_of(), dec.w.to_u64(), dec.h.to_u64(), ui.PixelOrder.Rgba8)
+                        }
+                        st.props.monitor_has_frame = true
+                    }
+                }
+                loop {
+                    match c.try_recv_event() {
+                        .None => break,
+                        .Some(ev) => {
+                            if ev is .ScreenshotData { entry, png_bytes, copy_to_clipboard } {
+                                let dec = try { image.decode(png_bytes.view_of(), image.Caps.default())? } catch { _ => image.Image { w: 0u32, h: 0u32, pixels: [] } }
+                                if dec.w > 0u32 && dec.h > 0u32 {
+                                    if copy_to_clipboard {
+                                        let _ = studio_win.clipboard_set_rgba(dec.pixels.view_of(), dec.w, dec.h)
+                                    }
+                                    let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                                        let _ = sh.upload_external(studio_ui.SCREENSHOT_SLOT, dec.pixels.view_of(), dec.w.to_u64(), dec.h.to_u64(), ui.PixelOrder.Rgba8)
+                                    }
+                                    st.props.shot_thumb_ready = true
+                                    st.props.status_toast = "Screenshot received: ${entry.filename}"
+                                }
+                            }
+                        },
+                    }
+                }
+            } else {
+                st.props.connected = false
+                st.props.rtt_ms = 0u32
+            }
+
+            // 2. Drain UI actions and forward over LAN
+            let acts = move st.pending_actions
+            st.pending_actions = []
+            for act in move acts {
+                match move act {
+                    .Noop => (),
+                    .SetHost { host } => { st.props.conn_host = host; save_op_cfg(mut st) },
+                    .SetPort { port } => { st.props.conn_port = port; save_op_cfg(mut st) },
+                    .SetToken { token } => { st.props.conn_token = token; save_op_cfg(mut st) },
+                    .ConnectToggle => {
+                        let prev = move client
+                        match move prev {
+                            .Some(oc) => {
+                                oc.disconnect()
+                                client = .None
+                                st.props.status_toast = "Disconnected"
+                            },
+                            .None => {
+                                save_op_cfg(mut st)
+                                let addr = "${st.props.conn_host}:${st.props.conn_port}"
+                                let nc_opt: Option<studio_net.OperatorClient> = try {
+                                    .Some(studio_net.OperatorClient.connect(addr, st.props.conn_token, "OperatorDesk-Blood")?)
+                                } catch { _ => .None }
+                                match move nc_opt {
+                                    .Some(nc) => {
+                                        client = .Some(move nc)
+                                        last_preview_seq = 0u64
+                                        st.props.status_toast = "Connecting to ${addr}…"
+                                    },
+                                    .None => {
+                                        client = .None
+                                        st.props.status_toast = "Invalid host:port address"
+                                    },
+                                }
+                            },
+                        }
+                    },
+                    .OpenSettings => {
+                        st.props.settings_open = true
+                        st.props.draft_paths = studio_protocol.StoragePaths.duplicate(st.props.snapshot.storage_paths)
+                    },
+                    .CloseSettings => { st.props.settings_open = false },
+                    .TakeCleanScreenshot => { if client is .Some(c) { c.send(.TakeScreenshot) } },
+                    .ToggleFullRecord => { if client is .Some(c) { c.send(.ToggleFullRecord) } },
+                    .ToggleHotRecord => { if client is .Some(c) { c.send(.ToggleHotRecord) } },
+                    .ToggleCleanFeed => {
+                        st.props.snapshot.clean_feed_bypass = !st.props.snapshot.clean_feed_bypass
+                        if client is .Some(c) { c.send(.SetCleanFeedBypass { bypass: st.props.snapshot.clean_feed_bypass }) }
+                    },
+                    .AddTextOverlay => {
+                        let id = try { std.Uuid.v4()? } catch { _ => std.Uuid.nil() }
+                        let ov = studio_protocol.OverlaySpec {
+                            id, name: "Text",
+                            kind: .Text { content: "سلام استودیو", font_size: 36.0, text_color: [255u8, 255u8, 255u8, 255u8], bg_color: [0u8, 0u8, 0u8, 160u8], padding: 8.0, align: .Center },
+                            transform: studio_protocol.OverlayTransform { x: 0.1, y: 0.72, width: 0.45, height: 0.12, z_index: (st.props.snapshot.overlays.len().to_i32() + 10i32) },
+                        }
+                        if client is .Some(c) { c.send(.UpsertOverlay { spec: ov }) }
+                        st.props.selected_overlay = .Some(id)
+                    },
+                    .AddImageOverlay => {
+                        if studio_win.pick_file("Select Overlay Image", "png;jpg;jpeg") is .Some(path) {
+                            let bytes = try { std.sys.Fs.read(path)? } catch { _ => [] }
+                            if !bytes.is_empty() {
+                                let id = try { std.Uuid.v4()? } catch { _ => std.Uuid.nil() }
+                                if client is .Some(c) {
+                                    c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec {
+                                        id, name: "Image",
+                                        kind: .Image { name: path, width: 640u32, height: 360u32 },
+                                        transform: studio_protocol.OverlayTransform { x: 0.1, y: 0.1, width: 0.35, height: 0.35, z_index: (st.props.snapshot.overlays.len().to_i32() + 10i32) },
+                                    } })
+                                    c.send(.UploadImage { overlay_id: id, png_or_jpeg: bytes })
+                                }
+                                st.props.selected_overlay = .Some(id)
+                            }
+                        }
+                    },
+                    .AddWindowOverlay => {
+                        if client is .Some(c) && st.props.snapshot.local_windows.len() > 0u64 {
+                            let wi = st.props.snapshot.local_windows[0]
+                            let id = try { std.Uuid.v4()? } catch { _ => std.Uuid.nil() }
+                            c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec {
+                                id, name: "Window",
+                                kind: .LiveWindow { source_label: wi.title.clone(), origin: .LocalNode },
+                                transform: studio_protocol.OverlayTransform { x: 0.12, y: 0.12, width: 0.4, height: 0.35, z_index: (st.props.snapshot.overlays.len().to_i32() + 10i32) },
+                            } })
+                            c.send(.StartLocalWindowCapture { overlay_id: id, hwnd: wi.hwnd })
+                        }
+                    },
+                    .PasteClipboardImage => {
+                        if studio_win.clipboard_get_rgba() is .Some(fr) {
+                            let png = try { studio_core.encode_rgba8_png(fr.width, fr.height, fr.pixels.view_of())? } catch { _ => [] }
+                            if !png.is_empty() && client is .Some(c) {
+                                let id = try { std.Uuid.v4()? } catch { _ => std.Uuid.nil() }
+                                c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec {
+                                    id, name: "Clipboard",
+                                    kind: .Image { name: "clipboard", width: fr.width, height: fr.height },
+                                    transform: studio_protocol.OverlayTransform { x: 0.15, y: 0.15, width: 0.35, height: 0.35, z_index: (st.props.snapshot.overlays.len().to_i32() + 10i32) },
+                                } })
+                                c.send(.UploadImage { overlay_id: id, png_or_jpeg: png })
+                            }
+                        } else {
+                            let txt = studio_win.clipboard_get_text()
+                            if !txt.is_empty() && client is .Some(c) {
+                                let id = try { std.Uuid.v4()? } catch { _ => std.Uuid.nil() }
+                                c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec {
+                                    id, name: "Clip Text",
+                                    kind: .Text { content: txt, font_size: 32.0, text_color: [255u8, 255u8, 255u8, 255u8], bg_color: [0u8, 0u8, 0u8, 160u8], padding: 8.0, align: .Center },
+                                    transform: studio_protocol.OverlayTransform { x: 0.1, y: 0.7, width: 0.5, height: 0.12, z_index: (st.props.snapshot.overlays.len().to_i32() + 10i32) },
+                                } })
+                            }
+                        }
+                    },
+                    .SelectOverlay { id } => { st.props.selected_overlay = .Some(id) },
+                    .ToggleVisible { id } => {
+                        if find_overlay_idx(st.props.snapshot.overlays.view_of(), id) is .Some(ix) {
+                            let o = st.props.snapshot.overlays[ix]
+                            let t = studio_protocol.OverlayTransform { visible: !o.transform.visible, ..o.transform }
+                            if client is .Some(c) { c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec { id: o.id, name: o.name.clone(), kind: studio_protocol.OverlayKind.duplicate(o.kind), transform: t } }) }
+                        }
+                    },
+                    .ToggleLock { id } => {
+                        if find_overlay_idx(st.props.snapshot.overlays.view_of(), id) is .Some(ix) {
+                            let o = st.props.snapshot.overlays[ix]
+                            let t = studio_protocol.OverlayTransform { locked: !o.transform.locked, ..o.transform }
+                            if client is .Some(c) { c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec { id: o.id, name: o.name.clone(), kind: studio_protocol.OverlayKind.duplicate(o.kind), transform: t } }) }
+                        }
+                    },
+                    .ToggleProjectorShow { id } => {
+                        if find_overlay_idx(st.props.snapshot.overlays.view_of(), id) is .Some(ix) {
+                            let o = st.props.snapshot.overlays[ix]
+                            let t = studio_protocol.OverlayTransform { show_on_projector: !o.transform.show_on_projector, ..o.transform }
+                            if client is .Some(c) { c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec { id: o.id, name: o.name.clone(), kind: studio_protocol.OverlayKind.duplicate(o.kind), transform: t } }) }
+                        }
+                    },
+                    .DeleteOverlay { id } => {
+                        if client is .Some(c) { c.send(.RemoveOverlay { id }) }
+                    },
+                    .MoveOverlay { id, dx, dy } => {
+                        if find_overlay_idx(st.props.snapshot.overlays.view_of(), id) is .Some(ix) {
+                            let o = st.props.snapshot.overlays[ix]
+                            let t = studio_ui.move_overlay_clamped(o.transform, dx, dy)
+                            if client is .Some(c) { c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec { id: o.id, name: o.name.clone(), kind: studio_protocol.OverlayKind.duplicate(o.kind), transform: t } }) }
+                        }
+                    },
+                    .ResizeOverlay { id, dw, dh } => {
+                        if find_overlay_idx(st.props.snapshot.overlays.view_of(), id) is .Some(ix) {
+                            let o = st.props.snapshot.overlays[ix]
+                            let t = studio_ui.resize_overlay_clamped(o.transform, dw, dh)
+                            if client is .Some(c) { c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec { id: o.id, name: o.name.clone(), kind: studio_protocol.OverlayKind.duplicate(o.kind), transform: t } }) }
+                        }
+                    },
+                    .SetOverlayText { id, text } => {
+                        if find_overlay_idx(st.props.snapshot.overlays.view_of(), id) is .Some(ix) {
+                            let o = st.props.snapshot.overlays[ix]
+                            if !o.transform.locked && o.kind is .Text { font_size, text_color, bg_color, padding, align, .. } {
+                                if client is .Some(c) { c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec { id: o.id, name: o.name.clone(), kind: .Text { content: text, font_size, text_color, bg_color, padding, align }, transform: o.transform } }) }
+                            }
+                        }
+                    },
+                    .SetOverlayOpacity { id, opacity } => {
+                        if find_overlay_idx(st.props.snapshot.overlays.view_of(), id) is .Some(ix) {
+                            let o = st.props.snapshot.overlays[ix]
+                            if !o.transform.locked {
+                                let t = studio_protocol.OverlayTransform { opacity: studio_protocol.clamp_f32(opacity, 0.0, 1.0), ..o.transform }
+                                if client is .Some(c) { c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec { id: o.id, name: o.name.clone(), kind: studio_protocol.OverlayKind.duplicate(o.kind), transform: t } }) }
+                            }
+                        }
+                    },
+                    .SetOverlayFontSize { id, size } => {
+                        if find_overlay_idx(st.props.snapshot.overlays.view_of(), id) is .Some(ix) {
+                            let o = st.props.snapshot.overlays[ix]
+                            if !o.transform.locked && o.kind is .Text { content, text_color, bg_color, padding, align, .. } {
+                                if client is .Some(c) { c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec { id: o.id, name: o.name.clone(), kind: .Text { content: content.clone(), font_size: size, text_color, bg_color, padding, align }, transform: o.transform } }) }
+                            }
+                        }
+                    },
+                    .SetOverlayZ { id, delta } => {
+                        if find_overlay_idx(st.props.snapshot.overlays.view_of(), id) is .Some(ix) {
+                            let o = st.props.snapshot.overlays[ix]
+                            if !o.transform.locked {
+                                let t = studio_protocol.OverlayTransform { z_index: o.transform.z_index + delta, ..o.transform }
+                                if client is .Some(c) { c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec { id: o.id, name: o.name.clone(), kind: studio_protocol.OverlayKind.duplicate(o.kind), transform: t } }) }
+                            }
+                        }
+                    },
+                    .NudgeZoom { delta } => { st.props.view.zoom_by(delta) },
+                    .ResetZoom => { st.props.view.reset() },
+                    .ToggleDropdown { which } => { st.props.open_dropdown = if st.props.open_dropdown == which { 0u8 } else { which } },
+                    .SelectVideo { id } => { if client is .Some(c) { c.send(.SelectVideoDevice { device_id: .Some(id) }) }; st.props.open_dropdown = 0u8 },
+                    .RefreshDevices | .RefreshWindows => { if client is .Some(c) { c.send(.RefreshDevices) } },
+                    .SelectAudioInput { name } => { st.props.snapshot.active_audio_input = name; send_audio_cfg(client, st.props.snapshot); st.props.open_dropdown = 0u8 },
+                    .SelectAudioOutput { name } => { st.props.snapshot.active_audio_output = name; send_audio_cfg(client, st.props.snapshot); st.props.open_dropdown = 0u8 },
+                    .TogglePassthrough => { st.props.snapshot.audio_passthrough = !st.props.snapshot.audio_passthrough; send_audio_cfg(client, st.props.snapshot) },
+                    .SetAudioGain { gain } => { st.props.snapshot.audio_gain = gain; send_audio_cfg(client, st.props.snapshot) },
+                    .ToggleAudioMute => { st.props.snapshot.audio_muted = !st.props.snapshot.audio_muted; send_audio_cfg(client, st.props.snapshot) },
+                    .SelectMonitorOutput { name } => { st.props.snapshot.monitor_output = name; send_audio_cfg(client, st.props.snapshot); st.props.open_dropdown = 0u8 },
+                    .ToggleMonitorEnabled => { st.props.snapshot.monitor_enabled = !st.props.snapshot.monitor_enabled; send_audio_cfg(client, st.props.snapshot) },
+                    .SetMonitorGain { gain } => { st.props.snapshot.monitor_gain = gain; send_audio_cfg(client, st.props.snapshot) },
+                    .ToggleMonitorMute => { st.props.snapshot.monitor_muted = !st.props.snapshot.monitor_muted; send_audio_cfg(client, st.props.snapshot) },
+                    .SelectTalkbackInput { name } => { st.props.snapshot.talkback_input = name; send_tb_cfg(client, st.props.snapshot); st.props.open_dropdown = 0u8 },
+                    .SelectTalkbackOutput { name } => { st.props.snapshot.talkback_output = name; send_tb_cfg(client, st.props.snapshot); st.props.open_dropdown = 0u8 },
+                    .ToggleTalkback => { st.props.snapshot.talkback_enabled = !st.props.snapshot.talkback_enabled; send_tb_cfg(client, st.props.snapshot) },
+                    .ToggleTalkbackPttMode => { st.props.snapshot.talkback_push_to_talk = !st.props.snapshot.talkback_push_to_talk; send_tb_cfg(client, st.props.snapshot) },
+                    .SetTalkbackPttHeld { held } => { if client is .Some(c) { c.send(.SetTalkbackPtt { held }) } },
+                    .SetTalkbackGain { gain } => { st.props.snapshot.talkback_gain = gain; send_tb_cfg(client, st.props.snapshot) },
+                    .SetTalkbackDucking { ducking } => { st.props.snapshot.talkback_ducking = ducking; send_tb_cfg(client, st.props.snapshot) },
+                    .SelectRecordAudioInput { name } => { st.props.snapshot.record_audio_input = name; if client is .Some(c) { c.send(.SetRecordAudioInput { input: clone_opt_str(st.props.snapshot.record_audio_input) }) }; st.props.open_dropdown = 0u8 },
+                    .ToggleProjector => { st.props.snapshot.projector_enabled = !st.props.snapshot.projector_enabled; send_proj_cfg(client, st.props.snapshot) },
+                    .SelectProjectorMonitor { index } => { st.props.snapshot.projector_monitor_index = index; send_proj_cfg(client, st.props.snapshot); st.props.open_dropdown = 0u8 },
+                    .ToggleProjectorTopmost => { st.props.snapshot.projector_topmost = !st.props.snapshot.projector_topmost; send_proj_cfg(client, st.props.snapshot) },
+                    .ToggleHideCursorOnDisplay2 => { st.props.snapshot.confine_cursor_to_primary = !st.props.snapshot.confine_cursor_to_primary; send_proj_cfg(client, st.props.snapshot) },
+                    .ToggleAutoFullRecord => {
+                        st.props.snapshot.hot_record.auto_full_record = !st.props.snapshot.hot_record.auto_full_record
+                        if client is .Some(c) { c.send(.SetAutoFullRecord { enabled: st.props.snapshot.hot_record.auto_full_record }) }
+                    },
+                    .SelectWhisperModel { id } => { st.props.snapshot.hot_record.selected_model_id = id; send_whisper_cfg(client, st.props.snapshot.hot_record); st.props.open_dropdown = 0u8 },
+                    .DownloadWhisperModel { id } => { if client is .Some(c) { c.send(.DownloadWhisperModel { model_id: id }) } },
+                    .DownloadWhisperRuntime => { if client is .Some(c) { c.send(.DownloadWhisperRuntime { cuda: st.props.snapshot.hot_record.whisper_use_cuda }) } },
+                    .SelectWhisperLang { lang } => { st.props.snapshot.hot_record.whisper_language = lang; send_whisper_cfg(client, st.props.snapshot.hot_record) },
+                    .ToggleWhisperCuda => { st.props.snapshot.hot_record.whisper_use_cuda = !st.props.snapshot.hot_record.whisper_use_cuda; send_whisper_cfg(client, st.props.snapshot.hot_record) },
+                    .ToggleWhisperAuto => { st.props.snapshot.hot_record.auto_transcribe = !st.props.snapshot.hot_record.auto_transcribe; send_whisper_cfg(client, st.props.snapshot.hot_record) },
+                    .CopyTranscript { text } => { let _ = studio_win.clipboard_set_text(text); st.props.status_toast = "Transcript copied" },
+                    .TranscriptToOverlay { text } => {
+                        if client is .Some(c) {
+                            let id = try { std.Uuid.v4()? } catch { _ => std.Uuid.nil() }
+                            c.send(.UpsertOverlay { spec: studio_protocol.OverlaySpec {
+                                id, name: "Transcript",
+                                kind: .Text { content: text, font_size: 32.0, text_color: [255u8, 255u8, 255u8, 255u8], bg_color: [0u8, 0u8, 0u8, 180u8], padding: 10.0, align: .Center },
+                                transform: studio_protocol.OverlayTransform { x: 0.08, y: 0.78, width: 0.84, height: 0.14, z_index: (st.props.snapshot.overlays.len().to_i32() + 10i32) },
+                            } })
+                        }
+                    },
+                    .CopyScreenshot { path } => {
+                        for e in st.props.snapshot.screenshots {
+                            if e.file_path == path && client is .Some(c) {
+                                c.send(.RequestScreenshotData { id: e.id, copy_to_clipboard: true })
+                                break
+                            }
+                        }
+                    },
+                    .ClearScreenshotHistory => { if client is .Some(c) { c.send(.ClearScreenshotHistory) } },
+                    .SetRecordingsDir { path } => { st.props.draft_paths.recordings_dir = path },
+                    .SetScreenshotsDir { path } => { st.props.draft_paths.screenshots_dir = path },
+                    .SetWhisperDir { path } => { st.props.draft_paths.whisper_dir = path },
+                    .SaveStoragePaths => {
+                        if client is .Some(c) {
+                            c.send(.SetStoragePaths { paths: studio_protocol.StoragePaths.normalized(st.props.draft_paths) })
+                            st.props.status_toast = "Sent storage paths to System 2"
+                        }
+                    },
+                    .ResetStoragePaths => {
+                        let def = studio_protocol.StoragePaths {}
+                        st.props.draft_paths = studio_protocol.StoragePaths.duplicate(def)
+                        if client is .Some(c) { c.send(.SetStoragePaths { paths: def }) }
+                    },
+                    .CheckForUpdates => { spawn_update_check(bg, mut workers, false) },
+                    .InstallUpdate => { spawn_update_install(bg, mut workers) },
+                    .RestartApp => { if studio_win.relaunch_self() { r.request_quit() } },
+                    _ => (),
+                }
+            }
+
+            // 3. Sync updater state
+            std.sync.Shared.with_mutex(bg) { mut g =>
+                st.props.update_status_label = g.upd_status.clone()
+                st.props.update_available_version = clone_opt_str(g.upd_avail_ver)
+                st.props.update_notes = g.upd_notes.clone()
+                st.props.update_busy = g.upd_busy
+                st.props.update_ready_restart = g.upd_ready
+                st.props.update_progress = if g.upd_busy { studio_win.download_progress() } else { g.upd_prog }
+            }
+        }
+        0u8
+    }
+}

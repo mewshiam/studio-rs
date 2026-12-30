@@ -1,0 +1,13 @@
+Package {
+    name: "studio_core"
+    src: "."
+    caps: [.Fs, .Clock, .Random, .Process, .Env, .Net, .Scheduler]
+    test_caps: [.Fs, .Clock, .Random, .Process, .Env, .Net, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "studio_protocol" },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "audio", source: .Blood },
+        Dep { name: "zip", source: .Blood },
+        Dep { name: "semver", source: .Blood },
+    ]
+}

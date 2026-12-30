@@ -1,0 +1,115 @@
+// In-app GitHub Release self-updater core: semver check, release JSON parsing,
+// zip extraction via pkg/zip, safe .exe -> .exe.old swap with rollback, and backup cleanup.
+namespace studio_core
+
+pub const CURRENT_VERSION: str = "0.6.0-blood.1"
+pub const RELEASES_LATEST_API: str = "https://api.github.com/repos/mewshiam/studio-rs/releases/latest"
+pub const RELEASE_ASSET_NAME: str = "studio-rs-blood-windows-x64.zip"
+
+@derive(Eq, Show)
+pub struct ReleaseInfo {
+    pub tag_name: str
+    pub version: str
+    pub release_notes: str
+    pub html_url: str
+    pub download_url: str
+    pub asset_size_bytes: u64
+}
+
+@derive(Show)
+pub enum UpdateStatus {
+    Idle
+    Checking
+    UpToDate { checked_version: str }
+    UpdateAvailable { info: ReleaseInfo }
+    Downloading { version: str, progress: f32 }
+    Installing { version: str }
+    ReadyToRestart { version: str }
+    Error { message: str }
+}
+
+@derive(std.Json)
+priv struct GhAsset {
+    name: str = ""
+    browser_download_url: str = ""
+    size: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct GhRelease {
+    tag_name: str = ""
+    body: str = ""
+    html_url: str = ""
+    assets: Vec<GhAsset> = []
+}
+
+pub fn strip_v_prefix(tag: str) -> str {
+    let t = tag.trim()
+    if t.starts_with("v") || t.starts_with("V") { t[1..t.len()].clone() } else { t.clone() }
+}
+
+pub fn is_newer_version(current: str, latest: str) -> bool {
+    let c = try { semver.Version.parse(strip_v_prefix(current))? } catch { _ => return false }
+    let l = try { semver.Version.parse(strip_v_prefix(latest))? } catch { _ => return false }
+    semver.Version.cmp_precedence(l, c) is Ordering.Greater
+}
+
+pub fn parse_github_release_json(current: str, body: str) -> Option<ReleaseInfo> fails { std.json.Bad } {
+    let gh = std.json.decode<GhRelease>(body)?
+    if !is_newer_version(current, gh.tag_name) {
+        return .None
+    }
+    for a in gh.assets {
+        if std.text.eq_ignore_ascii_case(a.name, RELEASE_ASSET_NAME) {
+            return .Some(ReleaseInfo {
+                tag_name: gh.tag_name.clone(),
+                version: strip_v_prefix(gh.tag_name),
+                release_notes: gh.body.trim(),
+                html_url: gh.html_url.clone(),
+                download_url: a.browser_download_url.clone(),
+                asset_size_bytes: a.size,
+            })
+        }
+    }
+    .None
+}
+
+// Extracts studio-node.exe, operator-desk.exe, and README.md from a release zip into staging_dir.
+pub fn extract_release_zip(zip_bytes: [u8], staging_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    std.sys.Fs.make_dir_all(staging_dir)?
+    let arch = zip.Archive.from_bytes(zip_bytes)?
+    let opts = zip.Options.default()
+    let extracted: Vec<str> = []
+    for e in arch.entries() {
+        let norm = e.path.replace("\\", "/")
+        if norm.ends_with("/") || norm.contains("..") {
+            continue
+        }
+        let parts = norm.split("/")
+        let fname = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { norm.clone() }
+        let keep = std.text.eq_ignore_ascii_case(fname, "studio-node.exe")
+            || std.text.eq_ignore_ascii_case(fname, "operator-desk.exe")
+            || std.text.eq_ignore_ascii_case(fname, "README.md")
+        if !keep { continue }
+        let data = arch.bytes(e.path, opts)?
+        std.sys.Fs.write(std.path.join(staging_dir, fname), data)?
+        extracted.push(fname)
+    }
+    extracted
+}
+
+pub fn cleanup_old_update_backups(exe_dir: str) needs { std.sys.Fs } {
+    let names: [str; 2] = ["studio-node.exe.old", "operator-desk.exe.old"]
+    for n in names {
+        let p = std.path.join(exe_dir, n)
+        let ex = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if ex {
+            let _ = try { std.sys.Fs.remove(p)? } catch { _ => () }
+        }
+    }
+    let staging = std.path.join(exe_dir, ".update_staging")
+    let st_ex = try { std.sys.Fs.exists(staging)? } catch { _ => false }
+    if st_ex {
+        let _ = try { std.sys.Fs.remove_tree(staging)? } catch { _ => () }
+    }
+}

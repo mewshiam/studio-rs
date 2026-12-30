@@ -1,0 +1,148 @@
+// Pure-Blood audio DSP math, soft clipping, click-free talkback gate, routing helpers,
+// and 16 kHz mono PCM16 WAV encoding (zero C FFI).
+namespace studio_core
+
+pub fn soft_clip(x: f32) -> f32 {
+    let ax = if x < 0.0 { -x } else { x }
+    if ax <= 0.9 {
+        x
+    } else {
+        let sign = if x < 0.0 { -1.0 } else { 1.0 }
+        let excess = (ax - 0.9) / 0.1
+        sign * (0.9 + 0.1 * std.f32.tanh(excess))
+    }
+}
+
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@derive(Copy)
+pub struct MixerRamp {
+    pub main_gate_env: f32 = 1.0
+    pub tb_gate_env: f32 = 0.0
+    pub duck_env: f32 = 1.0
+    pub sample_rate: u32 = 48000u32
+}
+
+pub fn step_toward(cur: f32, target: f32, step: f32) -> f32 {
+    if cur < target {
+        let n = cur + step
+        if n > target { target } else { n }
+    } else if cur > target {
+        let n = cur - step
+        if n < target { target } else { n }
+    } else {
+        target
+    }
+}
+
+// Mixes System 1 capture + one-way Operator Talkback into User 1 headphones.
+// Applies ~5 ms click-free gating, ~15 ms ducking ramp, and soft clipping.
+pub fn mix_user1_block(
+    mut ramp: MixerRamp,
+    capture_stereo: [f32],
+    talkback_mono: [f32],
+    main_enabled: bool,
+    main_gain: f32,
+    tb_live: bool,
+    tb_gain: f32,
+    tb_ducking: f32,
+) -> Vec<f32> {
+    let frames = capture_stereo.len() / 2u64
+    let out: Vec<f32> = Vec.filled(frames * 2u64, 0.0)
+    let sr = if ramp.sample_rate < 100u32 { 100u32 } else { ramp.sample_rate }
+    let gate_step = 1.0 / ((sr.to_f32() * 0.005) + 0.0001)
+    let duck_step = 1.0 / ((sr.to_f32() * 0.015) + 0.0001)
+    let main_target = if main_enabled { 1.0 } else { 0.0 }
+    let tb_target = if tb_live { 1.0 } else { 0.0 }
+    let duck_target = if tb_live { clamp_f32(1.0 - tb_ducking, 0.0, 1.0) } else { 1.0 }
+
+    for i in 0..frames {
+        ramp.main_gate_env = step_toward(ramp.main_gate_env, main_target, gate_step)
+        ramp.tb_gate_env = step_toward(ramp.tb_gate_env, tb_target, gate_step)
+        ramp.duck_env = step_toward(ramp.duck_env, duck_target, duck_step)
+
+        let cap_l = capture_stereo[i * 2u64] * main_gain * ramp.main_gate_env * ramp.duck_env
+        let cap_r = capture_stereo[i * 2u64 + 1u64] * main_gain * ramp.main_gate_env * ramp.duck_env
+        let tb_s = if i < talkback_mono.len() { talkback_mono[i] } else { 0.0 }
+        let tb_v = tb_s * tb_gain * ramp.tb_gate_env
+
+        out[i * 2u64] = soft_clip(cap_l + tb_v)
+        out[i * 2u64 + 1u64] = soft_clip(cap_r + tb_v)
+    }
+    out
+}
+
+// Mixes System 1 capture ONLY for Studio Monitor (System 2).
+// Invariant: Talkback NEVER enters the Studio Monitor.
+pub fn mix_monitor_block(capture_stereo: [f32], enabled: bool, muted: bool, gain: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(capture_stereo.len(), 0.0)
+    if !enabled || muted {
+        return out
+    }
+    for i in 0..capture_stereo.len() {
+        out[i] = soft_clip(capture_stereo[i] * gain)
+    }
+    out
+}
+
+// Mixes Full Background Recording stereo output (System 1 + live Talkback with 0.7 ducking).
+pub fn mix_full_record_block(capture_stereo: [f32], talkback_mono: [f32], tb_live: bool) -> Vec<f32> {
+    let frames = capture_stereo.len() / 2u64
+    let out: Vec<f32> = Vec.filled(frames * 2u64, 0.0)
+    let duck = if tb_live { 0.7 } else { 1.0 }
+    for i in 0..frames {
+        let tb_v = if tb_live && i < talkback_mono.len() { talkback_mono[i] } else { 0.0 }
+        out[i * 2u64] = soft_clip(capture_stereo[i * 2u64] * duck + tb_v)
+        out[i * 2u64 + 1u64] = soft_clip(capture_stereo[i * 2u64 + 1u64] * duck + tb_v)
+    }
+    out
+}
+
+// Duplicate-output check: resolves Option<str> against the default audio output device name.
+pub fn outputs_resolve_same(
+    a: Option<str>,
+    b: Option<str>,
+    outputs: [studio_protocol.AudioDeviceInfo],
+) -> bool {
+    let default_name: Option<str> = .None
+    for d in outputs {
+        if d.is_default {
+            default_name = .Some(d.name.clone())
+            break
+        }
+    }
+    let ra: Option<str> = match a { .Some(s) => .Some(s.clone()), .None => default_name.clone() }
+    let rb: Option<str> = match b { .Some(s) => .Some(s.clone()), .None => default_name.clone() }
+    match (ra, rb) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+// Encodes normalized mono f32 samples [-1..1] as a 16-bit PCM mono WAV file.
+pub fn encode_mono_wav_16bit(samples: [f32], sample_rate: u32) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2u64).to_u32()
+    let b = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+    b.push_str("RIFF")
+    b.push_u32_le(36u32 + data_bytes)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(sample_rate * 2u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+    for s in samples {
+        let clamped = clamp_f32(s, -1.0, 1.0)
+        let pcm = (clamped * 32767.0).to_i32().to_i16()
+        b.push_u16_le(pcm.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}

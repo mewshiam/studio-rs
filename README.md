@@ -1,19 +1,20 @@
 <div align="center">
 
-<img src="docs/assets/banner.svg" alt="studio-rs — Pure Native Rust Broadcast Node & Operator Desk" width="100%" />
+<img src="docs/assets/banner.svg" alt="studio-rs — Native Blood + C23 Broadcast Node & Operator Desk" width="100%" />
 
 <br />
 
-[![Build & Release Windows](https://github.com/mewshiam/studio-rs/actions/workflows/build.yml/badge.svg)](https://github.com/mewshiam/studio-rs/actions/workflows/build.yml)
-[![Latest Release](https://img.shields.io/github/v/release/mewshiam/studio-rs?color=3B82F6&label=release)](https://github.com/mewshiam/studio-rs/releases/latest)
+[![Build & Release Windows](https://github.com/mewshiam/studio-rs/actions/workflows/build.yml/badge.svg?branch=blood)](https://github.com/mewshiam/studio-rs/actions/workflows/build.yml)
+[![Prerelease](https://img.shields.io/badge/prerelease-v0.6.0--blood.1-purple)](https://github.com/mewshiam/studio-rs/releases/tag/v0.6.0-blood.1)
 [![Whisper Mirror](https://img.shields.io/badge/Whisper%20Models-GitHub%20Mirror-4CC38A)](https://github.com/mewshiam/studio-rs/releases/tag/whisper-models)
-[![Rust](https://img.shields.io/badge/Rust-stable%20MSVC-orange)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6)](https://github.com/mewshiam/studio-rs/releases/latest)
+[![Blood](https://img.shields.io/badge/Blood-v0.0.28%20%2B%20C23-crimson)](https://github.com/anomalyco/blood)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6)](https://github.com/mewshiam/studio-rs/releases/tag/v0.6.0-blood.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 <p>
-  <strong>Pure Native Rust</strong> multi-system video capture, crisp GPU overlay compositor, clean fullscreen Display 2 projector,<br />
-  one-way operator talkback, raw Hot Recording with local offline <strong>Whisper Large</strong>, and authenticated LAN control desk.
+  <strong>Native Blood (<code>v0.0.28</code>) + C23 Win32/COM</strong> multi-system video capture, crisp D3D11 overlay compositor, clean fullscreen Display 2 projector,<br />
+  one-way operator talkback, raw Hot Recording with local offline <strong>Whisper Large</strong>, and authenticated LAN control desk.<br />
+  <em>(The stable Rust <code>v0.5.0</code> release remains untouched on branch <code>main</code>.)</em>
 </p>
 
 [Features](#-features) ·
@@ -155,7 +156,7 @@ See **[`docs/WHISPER.md`](docs/WHISPER.md)** for full details, folder layout, ma
 ## 🚀 Quick Start
 
 ### 1. Download
-Download `studio-rs-windows-x64.zip` from the **[Latest Release](https://github.com/mewshiam/studio-rs/releases/latest)** and extract it.
+Download `studio-rs-blood-windows-x64.zip` from the **[`v0.6.0-blood.1` prerelease](https://github.com/mewshiam/studio-rs/releases/tag/v0.6.0-blood.1)** and extract it (or grab `studio-rs-windows-x64.zip` from the stable Rust [`v0.5.0` release](https://github.com/mewshiam/studio-rs/releases/latest)).
 
 ### 2. System 2 (`studio-node.exe`)
 1. Run `studio-node.exe`. On first launch it generates `config.json` with a random token and port `9420`.
@@ -181,16 +182,20 @@ Optional CLI flags:
 
 ## 🛠 Building from Source
 
-Requires Rust stable (`x86_64-pc-windows-msvc` recommended on Windows):
+Requires [Blood](https://github.com/anomalyco/blood) `v0.0.28`, Clang (`18+`), and MSVC / Windows SDK on Windows (Linux/macOS builds compile against `pkgs/studio_win/csrc/studio_win_stub.c` for tests):
 
 ```powershell
-cargo test --workspace
-cargo build --workspace --release
+blood check
+blood test
+blood build studio_node.main -o dist/studio-node.exe
+blood build operator_desk.main -o dist/operator-desk.exe
 ```
 
 Output binaries:
-- `target/release/studio-node.exe`
-- `target/release/operator-desk.exe`
+- `dist/studio-node.exe`
+- `dist/operator-desk.exe`
+
+Architecture on branch `blood`: 7 Blood packages (`studio_protocol`, `studio_core`, `studio_net`, `studio_win`, `studio_ui`, `studio_node`, `operator_desk`) backed by pure-C23 Win32/COM shims in `pkgs/studio_win/csrc/` (Media Foundation capture & `IMFSinkWriter`, WASAPI mixer/talkback, D3D11 compositor + GDI/Uniscribe RTL text rasterizer, `WH_MOUSE_LL` Cursor Shield, `PrintWindow` capture, and WinHTTP updater/Whisper client).
 
 ---
 
@@ -199,15 +204,15 @@ Output binaries:
 | Document | Description |
 | --- | --- |
 | **[`docs/README.fa.md`](docs/README.fa.md)** | راهنمای کامل فارسی (نصب، روتینگ صدا، تاک‌بک، دو حالت ضبط و ویسپر آفلاین، محافظ موس) |
-| **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** | Crate map, GPU compositor pipeline, lock-free audio mixer, MF recorder, and LAN protocol |
+| **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** | Rust `v0.5.0` architecture reference (`main` branch) |
 | **[`docs/WHISPER.md`](docs/WHISPER.md)** | Whisper model catalog, repo mirror & fallback downloads, CUDA→CPU fallback, offline setup |
-| **[`CHANGELOG.md`](CHANGELOG.md)** | Version history from `v0.1.0` to `v0.5.0` |
+| **[`CHANGELOG.md`](CHANGELOG.md)** | Version history from `v0.1.0` to `v0.6.0-blood.1` |
 
 ---
 
 ## 🇮🇷 راهنمای سریع فارسی
 
-- **`studio-node.exe` (سیستم ۲):** دریافت تصویر و صدای کم‌تاخیر از کارت کپچر (`GameLink U3` یا مشابه)، رندر اورلی‌ها روی GPU (`wgpu`)، پنل کنترل با زوم `100%–500%` روی **Display 1**، خروجی کاملاً تمیز (Clean Feed) بدون زوم روی **Display 2**، ضبط خام **Hot Recording** (`F10`) و تبدیل خودکار صدا به متن با **Whisper Large** آفلاین (CUDA + فال‌بک CPU).
+- **`studio-node.exe` (سیستم ۲):** بازنویسی‌شده با **Blood `v0.0.28` + C23 Win32/COM** — دریافت تصویر و صدای کم‌تاخیر از کارت کپچر (`GameLink U3` یا مشابه)، رندر اورلی‌ها روی GPU (`D3D11` + `GDI/Uniscribe RTL`)، پنل کنترل با زوم `100%–500%` روی **Display 1**، خروجی کاملاً تمیز (Clean Feed) بدون زوم روی **Display 2**، ضبط خام **Hot Recording** (`F10`) و تبدیل خودکار صدا به متن با **Whisper Large** آفلاین (CUDA + فال‌بک CPU).
 - **`operator-desk.exe` (سیستم ۳):** برنامه کنترل ریموت روی شبکه محلی (LAN) با پیش‌نمایش زنده، قفل لایه‌ها (`L`)، پیست فوری تصویر (`Ctrl+V`)، متن فارسی راست‌به‌چپ (RTL)، اشتراک‌گذاری پنجره، کنترل تاک‌بک یک‌طرفه (`F8`) و مشاهده/کپی خروجی متنی ویسپر.
 - دانلود مدل‌های ویسپر از میرور داخل همین ریپو ([`whisper-models`](https://github.com/mewshiam/studio-rs/releases/tag/whisper-models)) انجام می‌شود تا با اینترنت ایران راحت‌تر دانلود شوند.
 - **مستندات کامل فارسی را اینجا بخوانید:** [`docs/README.fa.md`](docs/README.fa.md)

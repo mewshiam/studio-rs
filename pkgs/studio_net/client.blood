@@ -1,0 +1,289 @@
+// Auto-reconnecting TCP client for operator_desk over std.sys.Net + std.sys.Thread.
+namespace studio_net
+
+@derive(Eq, Show)
+pub enum ConnectionStatus {
+    Connecting
+    Connected
+    AuthFailed { reason: str }
+    Disconnected
+}
+
+pub struct ClientShared {
+    pub stop: bool = false
+    pub status: ConnectionStatus = .Connecting
+    pub rtt_ms: f32 = 0.0
+    pub latest_state: Option<Vec<u8>> = .None
+    pub latest_preview: Option<Vec<u8>> = .None
+    pub preview_seq: u64 = 0u64
+    pub incoming_events: Vec<Vec<u8>> = []
+    pub outgoing: Vec<Vec<u8>> = []
+}
+
+pub linear struct OperatorClient {
+    priv shared: std.sync.Shared<std.sync.Mutex<ClientShared>>
+    priv worker: std.sys.Thread<()>
+}
+
+pub fn OperatorClient.connect(
+    addr_str: str,
+    token: str,
+    client_name: str,
+) -> OperatorClient needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { NetError } {
+    let addr = parse_host_port(addr_str)?
+    let shared = std.sync.Shared.new_mutex(ClientShared {})
+    let sh_bg = std.sync.Shared.share(shared)
+    let tok = token.clone()
+    let name = client_name.clone()
+    let started = std.sys.Thread.spawn(
+        (addr, move sh_bg, tok, name),
+        std.sys.Thread.Options {},
+        { move arg =>
+            let (target, st, t, cname) = arg
+            defer std.sync.Shared.release_mutex(move st)
+            run_client_loop(target, st, t, cname)
+        },
+    )
+    match move started {
+        .Ok(th) => OperatorClient { shared, worker: th },
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = err
+            let (_, st, _, _) = arg
+            std.sync.Shared.release_mutex(move st)
+            std.sync.Shared.release_mutex(move shared)
+            fail NetError.Closed
+        },
+    }
+}
+
+fn should_client_stop(shared: view std.sync.Shared<std.sync.Mutex<ClientShared>>) -> bool {
+    let s = false
+    std.sync.Shared.with_mutex(shared) { mut g => s = g.stop }
+    s
+}
+
+fn run_client_loop(
+    target: std.sys.SocketAddr,
+    shared: view std.sync.Shared<std.sync.Mutex<ClientShared>>,
+    token: str,
+    client_name: str,
+) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if should_client_stop(shared) { break }
+        std.sync.Shared.with_mutex(shared) { mut g => g.status = .Connecting }
+
+        let sock_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.connect(target, .Some(std.os.Timespec { sec: 3i64, nsec: 0i64 }))?)
+        } catch { _ => .None }
+
+        let .Some(fd) = sock_opt else {
+            std.sync.Shared.with_mutex(shared) { mut g => g.status = .Disconnected }
+            sleep_interruptible(shared, 1000u64)
+            continue
+        }
+
+        // Send Auth handshake
+        let auth_ok = perform_auth(fd, shared, token, client_name)
+        if !auth_ok {
+            std.sys.Net.close_quiet(move fd)
+            sleep_interruptible(shared, 1500u64)
+            continue
+        }
+
+        std.sync.Shared.with_mutex(shared) { mut g => g.status = .Connected }
+        let _ = try { std.sys.Net.set_nonblocking(fd, true)? } catch { _ => () }
+
+        let last_ping_ns = std.sys.Clock.now()
+        let last_ping_sent_ns = last_ping_ns
+        loop {
+            if should_client_stop(shared) { break }
+
+            // Flush outgoing queue
+            let to_send: Vec<Vec<u8>> = []
+            std.sync.Shared.with_mutex(shared) { mut g =>
+                to_send = std.mem.take(mut g.outgoing)
+            }
+            let failed = false
+            for pkt in to_send {
+                let _ = try { write_frame(fd, pkt)? } catch { _ => {
+                    failed = true
+                    break
+                } }
+            }
+            if failed { break }
+
+            // Periodic RTT Ping every 2 seconds
+            let now_ns = std.sys.Clock.now()
+            if now_ns - last_ping_ns >= 2_000_000_000u64 {
+                last_ping_ns = now_ns
+                last_ping_sent_ns = now_ns
+                let ts_ms = now_ns / 1_000_000u64
+                let ping_bytes = try {
+                    studio_protocol.encode_client_payload(.Ping { timestamp_ms: ts_ms })?
+                } catch { _ => break }
+                let _ = try { write_frame(fd, ping_bytes)? } catch { _ => break }
+            }
+
+            // Drain incoming server frames
+            let closed = false
+            loop {
+                let got: Option<Vec<u8>> = try {
+                    try_read_frame(fd)?
+                } catch { _ => { closed = true; break } }
+                let .Some(payload) = got else { break }
+                let parsed: Option<studio_protocol.ServerMessage> = try {
+                    .Some(studio_protocol.decode_server_payload(payload)?)
+                } catch { _ => .None }
+                match parsed {
+                    .Some(.StateSnapshot { .. }) => {
+                        std.sync.Shared.with_mutex(shared) { mut g =>
+                            g.latest_state = .Some(move payload)
+                        }
+                    },
+                    .Some(.PreviewFrame { .. }) => {
+                        std.sync.Shared.with_mutex(shared) { mut g =>
+                            g.preview_seq += 1u64
+                            g.latest_preview = .Some(move payload)
+                        }
+                    },
+                    .Some(.ScreenshotData { .. }) => {
+                        std.sync.Shared.with_mutex(shared) { mut g =>
+                            if g.incoming_events.len() >= 16u64 {
+                                try { let _ = g.incoming_events.remove(0u64)? } catch { _ => () }
+                            }
+                            g.incoming_events.push(move payload)
+                        }
+                    },
+                    .Some(.Pong { .. }) => {
+                        let rtt = (std.sys.Clock.now() - last_ping_sent_ns).to_f32() / 1_000_000.0
+                        std.sync.Shared.with_mutex(shared) { mut g => g.rtt_ms = rtt }
+                    },
+                    _ => {},
+                }
+            }
+            if closed { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+
+        std.sys.Net.close_quiet(move fd)
+        if should_client_stop(shared) { break }
+        std.sync.Shared.with_mutex(shared) { mut g => g.status = .Disconnected }
+        sleep_interruptible(shared, 1500u64)
+    }
+}
+
+fn perform_auth(
+    fd: std.os.Fd,
+    shared: view std.sync.Shared<std.sync.Mutex<ClientShared>>,
+    token: str,
+    client_name: str,
+) -> bool needs { std.sys.Net } {
+    let auth_bytes = try {
+        studio_protocol.encode_client_payload(.Auth { token: token.clone(), client_name: client_name.clone() })?
+    } catch { _ => return false }
+    let _ = try { write_frame(fd, auth_bytes)? } catch { _ => return false }
+    let resp_raw = try { read_frame_blocking(fd)? } catch { _ => return false }
+    let resp = try { studio_protocol.decode_server_payload(resp_raw)? } catch { _ => return false }
+    match resp {
+        .AuthResult { ok: true, .. } => true,
+        .AuthResult { ok: false, error } => {
+            let reason = match error { .Some(e) => e, .None => "Unauthorized" }
+            std.sync.Shared.with_mutex(shared) { mut g =>
+                g.status = .AuthFailed { reason }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn sleep_interruptible(shared: view std.sync.Shared<std.sync.Mutex<ClientShared>>, total_ms: u64) needs { std.sys.Clock } {
+    let elapsed: u64 = 0u64
+    loop {
+        if elapsed >= total_ms || should_client_stop(shared) { break }
+        std.sys.Clock.sleep(std.time.millis(25))
+        elapsed += 25u64
+    }
+}
+
+pub fn OperatorClient.send(c: view OperatorClient, msg: studio_protocol.ClientMessage) {
+    let encoded = try {
+        studio_protocol.encode_client_payload(msg)?
+    } catch { _ => return }
+    std.sync.Shared.with_mutex(c.shared) { mut g =>
+        if g.outgoing.len() < 128u64 {
+            g.outgoing.push(move encoded)
+        }
+    }
+}
+
+pub fn OperatorClient.status(c: view OperatorClient) -> ConnectionStatus {
+    let st: ConnectionStatus = .Disconnected
+    std.sync.Shared.with_mutex(c.shared) { mut g =>
+        st = match g.status {
+            .Connecting => .Connecting,
+            .Connected => .Connected,
+            .Disconnected => .Disconnected,
+            .AuthFailed { reason } => .AuthFailed { reason: reason.clone() },
+        }
+    }
+    st
+}
+
+pub fn OperatorClient.rtt_ms(c: view OperatorClient) -> f32 {
+    let r: f32 = 0.0
+    std.sync.Shared.with_mutex(c.shared) { mut g => r = g.rtt_ms }
+    r
+}
+
+pub fn OperatorClient.take_latest_state(c: view OperatorClient) -> Option<studio_protocol.NodeStateSnapshot> {
+    let raw_opt: Option<Vec<u8>> = .None
+    std.sync.Shared.with_mutex(c.shared) { mut g =>
+        raw_opt = std.mem.take(mut g.latest_state)
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    let parsed: Option<studio_protocol.ServerMessage> = try {
+        .Some(studio_protocol.decode_server_payload(raw)?)
+    } catch { _ => .None }
+    match parsed {
+        .Some(.StateSnapshot { state }) => .Some(state),
+        _ => .None,
+    }
+}
+
+pub fn OperatorClient.take_preview_if_newer(c: view OperatorClient, last_seq: u64) -> Option<(u64, u32, u32, Vec<u8>)> {
+    let raw_opt: Option<(u64, Vec<u8>)> = .None
+    std.sync.Shared.with_mutex(c.shared) { mut g =>
+        if g.preview_seq > last_seq {
+            if g.latest_preview is .Some(p) {
+                raw_opt = .Some((g.preview_seq, p.clone()))
+            }
+        }
+    }
+    let .Some((seq, raw)) = raw_opt else { return .None }
+    let parsed: Option<studio_protocol.ServerMessage> = try {
+        .Some(studio_protocol.decode_server_payload(raw)?)
+    } catch { _ => .None }
+    match parsed {
+        .Some(.PreviewFrame { width, height, jpeg_bytes, .. }) => .Some((seq, width, height, jpeg_bytes)),
+        _ => .None,
+    }
+}
+
+pub fn OperatorClient.try_recv_event(c: view OperatorClient) -> Option<studio_protocol.ServerMessage> {
+    let raw_opt: Option<Vec<u8>> = .None
+    std.sync.Shared.with_mutex(c.shared) { mut g =>
+        if !g.incoming_events.is_empty() {
+            raw_opt = try { .Some(g.incoming_events.remove(0u64)?) } catch { _ => .None }
+        }
+    }
+    let .Some(raw) = raw_opt else { return .None }
+    try { .Some(studio_protocol.decode_server_payload(raw)?) } catch { _ => .None }
+}
+
+pub fn OperatorClient.disconnect(move c: OperatorClient) {
+    let OperatorClient { shared, worker } = c
+    std.sync.Shared.with_mutex(shared) { mut g => g.stop = true }
+    let () = std.sys.Thread.join(move worker)
+    std.sync.Shared.release_mutex(move shared)
+}

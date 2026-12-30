@@ -1,0 +1,351 @@
+// Multi-client authenticated TCP server for studio_node over std.sys.Net + std.sys.Thread.
+// Uses pre-encoded frame payloads in Shared<Mutex<ServerShared>> so each snapshot/preview
+// is serialized once regardless of how many operator_desk clients are connected.
+namespace studio_net
+
+pub struct ServerEvent {
+    pub seq: u64
+    pub payload: Vec<u8>
+}
+
+pub struct ServerShared {
+    pub stop: bool = false
+    pub bound_port: u16 = 0u16
+    pub connected_count: u64 = 0u64
+    pub state_seq: u64 = 0u64
+    pub state_payload: Vec<u8> = []
+    pub preview_seq: u64 = 0u64
+    pub preview_payload: Vec<u8> = []
+    pub event_seq: u64 = 0u64
+    pub events: Vec<ServerEvent> = []
+    pub incoming: Vec<Vec<u8>> = []
+}
+
+pub linear struct ServerHandle {
+    priv shared: std.sync.Shared<std.sync.Mutex<ServerShared>>
+    priv accept_thread: std.sys.Thread<()>
+    pub port: u16
+}
+
+fn spawn_client_worker(
+    move fd: std.os.Fd,
+    shared: view std.sync.Shared<std.sync.Mutex<ServerShared>>,
+    expected_token: str,
+    mut workers: std.Vec<std.sys.Thread<()>>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Threads } {
+    let sh_c = std.sync.Shared.share(shared)
+    let tok = expected_token.clone()
+    let started = std.sys.Thread.spawn(
+        (move fd, move sh_c, tok),
+        std.sys.Thread.Options {},
+        { move arg =>
+            let (sock, st, expected) = arg
+            defer std.sync.Shared.release_mutex(move st)
+            defer std.sys.Net.close_quiet(move sock)
+            run_client_session(sock, st, expected)
+        },
+    )
+    match move started {
+        .Ok(th) => {
+            workers.push_linear(move th)
+        },
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = err
+            let (sock, st, _) = arg
+            std.sync.Shared.release_mutex(move st)
+            std.sys.Net.close_quiet(move sock)
+        },
+    }
+}
+
+fn run_client_session(
+    fd: std.os.Fd,
+    shared: view std.sync.Shared<std.sync.Mutex<ServerShared>>,
+    expected_token: str,
+) needs { std.sys.Net, std.sys.Clock } {
+    // 1. First message MUST be ClientMessage.Auth
+    let auth_raw = try { read_frame_blocking(fd)? } catch { _ => return }
+    let auth_msg = try { studio_protocol.decode_client_payload(auth_raw)? } catch { _ => return }
+    let ok = match auth_msg {
+        .Auth { token, .. } => token == expected_token,
+        _ => false,
+    }
+    if !ok {
+        let rej = try {
+            studio_protocol.encode_server_payload(.AuthResult { ok: false, error: .Some("Invalid authentication token") })?
+        } catch { _ => return }
+        let _ = try { write_frame(fd, rej)? } catch { _ => () }
+        return
+    }
+    let ack = try {
+        studio_protocol.encode_server_payload(.AuthResult { ok: true, error: .None })?
+    } catch { _ => return }
+    let _ = try { write_frame(fd, ack)? } catch { _ => return }
+
+    // 2. Send initial state snapshot & register connection
+    let init_state: Vec<u8> = []
+    let last_state_seq: u64 = 0u64
+    let last_preview_seq: u64 = 0u64
+    let last_event_seq: u64 = 0u64
+    std.sync.Shared.with_mutex(shared) { mut g =>
+        g.connected_count += 1u64
+        last_state_seq = g.state_seq
+        init_state = g.state_payload.clone()
+        last_preview_seq = g.preview_seq
+        last_event_seq = g.event_seq
+    }
+    if !init_state.is_empty() {
+        let init_failed = false
+        let _ = try { write_frame(fd, init_state)? } catch { _ => {
+            init_failed = true
+        } }
+        if init_failed {
+            std.sync.Shared.with_mutex(shared) { mut g =>
+                if g.connected_count > 0u64 { g.connected_count -= 1u64 }
+            }
+            return
+        }
+    }
+
+    // 3. Switch to non-blocking for bidirectional polling
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)? } catch { _ => () }
+    loop {
+        let should_stop = false
+        let out_state: Option<Vec<u8>> = .None
+        let out_preview: Option<Vec<u8>> = .None
+        let out_events: Vec<Vec<u8>> = []
+
+        std.sync.Shared.with_mutex(shared) { mut g =>
+            should_stop = g.stop
+            if g.state_seq > last_state_seq && !g.state_payload.is_empty() {
+                last_state_seq = g.state_seq
+                out_state = .Some(g.state_payload.clone())
+            }
+            if g.preview_seq > last_preview_seq && !g.preview_payload.is_empty() {
+                last_preview_seq = g.preview_seq
+                out_preview = .Some(g.preview_payload.clone())
+            }
+            for ev in g.events {
+                if ev.seq > last_event_seq {
+                    out_events.push(ev.payload.clone())
+                    last_event_seq = ev.seq
+                }
+            }
+        }
+        if should_stop { break }
+
+        let send_failed = false
+        if out_state is .Some(p) {
+            let _ = try { write_frame(fd, p)? } catch { _ => send_failed = true }
+        }
+        if !send_failed && out_preview is .Some(p) {
+            let _ = try { write_frame(fd, p)? } catch { _ => send_failed = true }
+        }
+        if !send_failed {
+            for ev_p in out_events {
+                let _ = try { write_frame(fd, ev_p)? } catch { _ => {
+                    send_failed = true
+                    break
+                } }
+            }
+        }
+        if send_failed { break }
+
+        // Drain incoming client frames
+        let recv_closed = false
+        loop {
+            let got: Option<Vec<u8>> = try {
+                try_read_frame(fd)?
+            } catch {
+                _ => { recv_closed = true; break }
+            }
+            let .Some(payload) = got else { break }
+            let maybe_msg: Option<studio_protocol.ClientMessage> = try {
+                .Some(studio_protocol.decode_client_payload(payload)?)
+            } catch { _ => .None }
+            match maybe_msg {
+                .Some(.Ping { timestamp_ms }) => {
+                    let pong = try {
+                        studio_protocol.encode_server_payload(.Pong { timestamp_ms })?
+                    } catch { _ => { recv_closed = true; break } }
+                    let _ = try { write_frame(fd, pong)? } catch { _ => { recv_closed = true; break } }
+                },
+                .Some(_) => {
+                    std.sync.Shared.with_mutex(shared) { mut g =>
+                        if g.incoming.len() < 256u64 {
+                            g.incoming.push(move payload)
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        if recv_closed { break }
+
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+
+    std.sync.Shared.with_mutex(shared) { mut g =>
+        if g.connected_count > 0u64 { g.connected_count -= 1u64 }
+    }
+}
+
+pub fn ServerHandle.start(
+    bind_ip: str,
+    port: u16,
+    token: str,
+    move initial_state: studio_protocol.NodeStateSnapshot,
+) -> ServerHandle needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { NetError } {
+    let addr = try {
+        std.sys.SocketAddr.parse_ip(bind_ip, port)?
+    } catch {
+        _ => fail NetError.InvalidAddress { addr: "${bind_ip}:${port}" }
+    }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16, v6_only: .None }
+    let listener = try {
+        std.sys.Net.listen(addr, opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail NetError.Io { kind }
+    }
+    let actual_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        _ => port
+    }
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)? } catch { _ => () }
+
+    let init_payload = try {
+        studio_protocol.encode_server_payload(.StateSnapshot { state: initial_state })?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail NetError.Protocol { err }
+        }
+    }
+
+    let shared = std.sync.Shared.new_mutex(ServerShared {
+        bound_port: actual_port,
+        state_seq: 1u64,
+        state_payload: init_payload,
+    })
+    let sh_bg = std.sync.Shared.share(shared)
+    let tok = token.clone()
+    let started = std.sys.Thread.spawn(
+        (move listener, move sh_bg, tok),
+        std.sys.Thread.Options {},
+        { move arg =>
+            let (lis, st, expected) = arg
+            let workers: std.Vec<std.sys.Thread<()>> = std.Vec.new_linear()
+            defer {
+                std.sync.Shared.release_mutex(move st)
+            }
+            defer {
+                std.sys.Net.close_quiet(move lis)
+            }
+            loop {
+                let should_stop = false
+                std.sync.Shared.with_mutex(st) { mut g => should_stop = g.stop }
+                if should_stop { break }
+                let client_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept(lis)?)
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind is .WouldBlock { .None } else { break }
+                    }
+                }
+                match move client_opt {
+                    .Some(cfd) => {
+                        spawn_client_worker(move cfd, st, expected, mut workers)
+                    },
+                    .None => std.sys.Clock.sleep(std.time.millis(10)),
+                }
+            }
+            workers.drain_with { move th =>
+                let () = std.sys.Thread.join(move th)
+            }
+        },
+    )
+    match move started {
+        .Ok(th) => ServerHandle { shared, accept_thread: th, port: actual_port },
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = err
+            let (lis, st, _) = arg
+            std.sys.Net.close_quiet(move lis)
+            std.sync.Shared.release_mutex(move st)
+            std.sync.Shared.release_mutex(move shared)
+            fail NetError.Closed
+        },
+    }
+}
+
+pub fn ServerHandle.publish_state(s: view ServerHandle, move state: studio_protocol.NodeStateSnapshot) {
+    let encoded = try {
+        studio_protocol.encode_server_payload(.StateSnapshot { state })?
+    } catch { _ => return }
+    std.sync.Shared.with_mutex(s.shared) { mut g =>
+        g.state_seq += 1u64
+        g.state_payload = encoded
+    }
+}
+
+pub fn ServerHandle.publish_preview(
+    s: view ServerHandle,
+    width: u32,
+    height: u32,
+    timestamp_ms: u64,
+    jpeg_bytes: [u8],
+) {
+    let encoded = try {
+        studio_protocol.encode_server_payload(.PreviewFrame {
+            width, height, timestamp_ms, jpeg_bytes: jpeg_bytes.to_vec(),
+        })?
+    } catch { _ => return }
+    std.sync.Shared.with_mutex(s.shared) { mut g =>
+        g.preview_seq += 1u64
+        g.preview_payload = encoded
+    }
+}
+
+pub fn ServerHandle.broadcast_event(s: view ServerHandle, msg: studio_protocol.ServerMessage) {
+    let encoded = try {
+        studio_protocol.encode_server_payload(msg)?
+    } catch { _ => return }
+    std.sync.Shared.with_mutex(s.shared) { mut g =>
+        g.event_seq += 1u64
+        let seq = g.event_seq
+        g.events.push(ServerEvent { seq, payload: encoded })
+        if g.events.len() > 16u64 {
+            try { let _ = g.events.remove(0u64)? } catch { _ => () }
+        }
+    }
+}
+
+pub fn ServerHandle.connected_operators(s: view ServerHandle) -> u64 {
+    let count: u64 = 0u64
+    std.sync.Shared.with_mutex(s.shared) { mut g => count = g.connected_count }
+    count
+}
+
+pub fn ServerHandle.drain_incoming(s: view ServerHandle) -> Vec<studio_protocol.ClientMessage> {
+    let raw_list: Vec<Vec<u8>> = []
+    std.sync.Shared.with_mutex(s.shared) { mut g =>
+        raw_list = std.mem.take(mut g.incoming)
+    }
+    let out: Vec<studio_protocol.ClientMessage> = []
+    for raw in raw_list {
+        let parsed: Option<studio_protocol.ClientMessage> = try {
+            .Some(studio_protocol.decode_client_payload(raw)?)
+        } catch { _ => .None }
+        if parsed is .Some(m) {
+            out.push(move m)
+        }
+    }
+    out
+}
+
+pub fn ServerHandle.stop(move s: ServerHandle) {
+    let ServerHandle { shared, accept_thread, .. } = s
+    std.sync.Shared.with_mutex(shared) { mut g => g.stop = true }
+    let () = std.sys.Thread.join(move accept_thread)
+    std.sync.Shared.release_mutex(move shared)
+}

@@ -1,0 +1,428 @@
+// Wire protocol types shared between studio_node (System 2) and operator_desk (System 3).
+// Mirrors v0.5.0 protocol parity in pure Blood (caps: []).
+namespace studio_protocol
+
+pub const DEFAULT_PORT: u16 = 9420u16
+pub const MAX_FRAME_SIZE: u64 = 33_554_432u64
+pub const TEST_PATTERN_DEVICE_ID: str = "__test_pattern__"
+
+@derive(Copy, Eq, Show)
+pub enum WindowOrigin {
+    LocalNode
+    RemoteOperator
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Auto
+    Left
+    Center
+    Right
+}
+
+@derive(Eq, Show)
+pub struct HotkeyBinding {
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    pub key: str = ""
+}
+
+pub fn HotkeyBinding.duplicate(b: HotkeyBinding) -> HotkeyBinding {
+    HotkeyBinding { ctrl: b.ctrl, alt: b.alt, shift: b.shift, key: b.key.clone() }
+}
+
+pub fn HotkeyBinding.clean_feed_default() -> HotkeyBinding {
+    HotkeyBinding { ctrl: false, alt: false, shift: false, key: "F9" }
+}
+
+pub fn HotkeyBinding.talkback_default() -> HotkeyBinding {
+    HotkeyBinding { ctrl: false, alt: false, shift: false, key: "F8" }
+}
+
+pub fn HotkeyBinding.record_default() -> HotkeyBinding {
+    HotkeyBinding { ctrl: false, alt: false, shift: false, key: "F10" }
+}
+
+pub fn HotkeyBinding.display_label(b: HotkeyBinding) -> str {
+    let out = ""
+    if b.ctrl { out.push("Ctrl+") }
+    if b.alt { out.push("Alt+") }
+    if b.shift { out.push("Shift+") }
+    out.push(b.key)
+    out
+}
+
+pub fn HotkeyBinding.to_win32_vk(b: HotkeyBinding) -> Option<u32> {
+    let k = b.key
+    if k.starts_with("F") && k.len() >= 2 && k.len() <= 3 {
+        let rest = k[1..k.len()]
+        let parsed = try { std.num.parse_u64(rest)? } catch { _ => 0u64 }
+        if parsed >= 1u64 && parsed <= 12u64 {
+            return .Some((0x70u64 + (parsed - 1u64)).to_u32())
+        }
+    }
+    if k.starts_with("Numpad") && k.len() == 7 {
+        let ch = k.byte(6)
+        if ch >= '0' && ch <= '9' {
+            return .Some(0x60u32 + (ch - '0').to_u32())
+        }
+    }
+    if k.len() == 1 {
+        let ch = k.byte(0)
+        if ch >= 'a' && ch <= 'z' {
+            return .Some((ch - 'a' + 'A').to_u32())
+        }
+        if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
+            return .Some(ch.to_u32())
+        }
+    }
+    match k {
+        "Space" => .Some(0x20u32),
+        "Pause" => .Some(0x13u32),
+        "ScrollLock" => .Some(0x91u32),
+        "Insert" => .Some(0x2Du32),
+        "Home" => .Some(0x24u32),
+        "End" => .Some(0x23u32),
+        "PageUp" => .Some(0x21u32),
+        "PageDown" => .Some(0x22u32),
+        "Backquote" => .Some(0xC0u32),
+        "Minus" => .Some(0xBDu32),
+        "Equals" => .Some(0xBBu32),
+        "LeftBracket" => .Some(0xDBu32),
+        "RightBracket" => .Some(0xDDu32),
+        "Backslash" => .Some(0xDCu32),
+        "Semicolon" => .Some(0xBAu32),
+        "Quote" => .Some(0xDEu32),
+        "Comma" => .Some(0xBCu32),
+        "Period" => .Some(0xBEu32),
+        "Slash" => .Some(0xBFu32),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub enum OverlayKind {
+    Text {
+        content: str
+        font_size: f32
+        text_color: [u8; 4]
+        bg_color: [u8; 4]
+        padding: f32
+        align: TextAlign
+    }
+    Image {
+        name: str
+        width: u32
+        height: u32
+    }
+    LiveWindow {
+        source_label: str
+        origin: WindowOrigin
+    }
+}
+
+pub fn OverlayKind.duplicate(k: OverlayKind) -> OverlayKind {
+    match k {
+        .Text { content, font_size, text_color, bg_color, padding, align } =>
+            .Text { content: content.clone(), font_size, text_color, bg_color, padding, align },
+        .Image { name, width, height } =>
+            .Image { name: name.clone(), width, height },
+        .LiveWindow { source_label, origin } =>
+            .LiveWindow { source_label: source_label.clone(), origin },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct OverlayTransform {
+    pub x: f32 = 0.1
+    pub y: f32 = 0.1
+    pub width: f32 = 0.35
+    pub height: f32 = 0.2
+    pub crop: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub opacity: f32 = 1.0
+    pub z_index: i32 = 10
+    pub visible: bool = true
+    pub show_on_projector: bool = true
+    pub locked: bool = false
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn OverlayTransform.clamped(t: OverlayTransform) -> OverlayTransform {
+    OverlayTransform {
+        x: clamp_f32(t.x, -0.5, 0.98),
+        y: clamp_f32(t.y, -0.5, 0.98),
+        width: clamp_f32(t.width, 0.02, 1.5),
+        height: clamp_f32(t.height, 0.02, 1.5),
+        crop: [
+            clamp_f32(t.crop[0], 0.0, 0.49),
+            clamp_f32(t.crop[1], 0.0, 0.49),
+            clamp_f32(t.crop[2], 0.0, 0.49),
+            clamp_f32(t.crop[3], 0.0, 0.49),
+        ],
+        opacity: clamp_f32(t.opacity, 0.0, 1.0),
+        z_index: t.z_index,
+        visible: t.visible,
+        show_on_projector: t.show_on_projector,
+        locked: t.locked,
+    }
+}
+
+@derive(Eq, Show)
+pub struct OverlaySpec {
+    pub id: std.Uuid
+    pub name: str
+    pub kind: OverlayKind
+    pub transform: OverlayTransform
+}
+
+pub fn OverlaySpec.duplicate(o: OverlaySpec) -> OverlaySpec {
+    OverlaySpec {
+        id: o.id,
+        name: o.name.clone(),
+        kind: OverlayKind.duplicate(o.kind),
+        transform: o.transform,
+    }
+}
+
+@derive(Eq, Show)
+pub struct CaptureDeviceInfo {
+    pub id: str
+    pub name: str
+    pub is_synthetic: bool
+}
+
+@derive(Eq, Show)
+pub struct AudioDeviceInfo {
+    pub name: str
+    pub is_default: bool
+}
+
+@derive(Eq, Show)
+pub struct MonitorInfo {
+    pub index: u64
+    pub name: str
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub is_primary: bool
+}
+
+@derive(Eq, Show)
+pub struct WindowInfo {
+    pub hwnd: i64
+    pub title: str
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Eq, Show)
+pub struct TelemetrySnapshot {
+    pub capture_fps: f32 = 0.0
+    pub render_fps: f32 = 0.0
+    pub capture_width: u32 = 0
+    pub capture_height: u32 = 0
+    pub pixel_format: str = ""
+    pub frame_latency_ms: f32 = 0.0
+    pub signal_locked: bool = false
+    pub connected_operators: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct WhisperModelInfo {
+    pub id: str
+    pub label: str
+    pub filename: str
+    pub size_mb: u32
+    pub installed: bool
+}
+
+@derive(Eq, Show)
+pub struct TranscriptEntry {
+    pub id: std.Uuid
+    pub timestamp_label: str
+    pub mp4_path: str
+    pub txt_path: str
+    pub text: str
+    pub model_id: str
+    pub backend_used: str
+    pub duration_secs: f32
+}
+
+pub struct HotRecordState {
+    pub recording: bool = false
+    pub recording_elapsed_secs: f32 = 0.0
+    pub transcribing: bool = false
+    pub whisper_status: str = ""
+    pub active_backend: str = ""
+    pub cuda_runtime_installed: bool = false
+    pub cpu_runtime_installed: bool = false
+    pub downloading: bool = false
+    pub download_label: str = ""
+    pub download_progress: f32 = 0.0
+    pub selected_model_id: str = ""
+    pub custom_model_path: Option<str> = .None
+    pub whisper_language: str = "fa"
+    pub whisper_use_cuda: bool = true
+    pub auto_transcribe: bool = true
+    pub models: Vec<WhisperModelInfo> = []
+    pub latest_transcript: Option<TranscriptEntry> = .None
+    pub recent_transcripts: Vec<TranscriptEntry> = []
+    pub full_recording: bool = false
+    pub full_recording_elapsed_secs: f32 = 0.0
+    pub auto_full_record: bool = false
+    pub full_recording_status: str = ""
+    pub full_recording_last_path: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct StoragePaths {
+    pub recordings_dir: str = "recordings"
+    pub screenshots_dir: str = "screenshots"
+    pub whisper_dir: str = "whisper"
+}
+
+pub fn StoragePaths.duplicate(p: StoragePaths) -> StoragePaths {
+    StoragePaths {
+        recordings_dir: p.recordings_dir.clone(),
+        screenshots_dir: p.screenshots_dir.clone(),
+        whisper_dir: p.whisper_dir.clone(),
+    }
+}
+
+pub fn StoragePaths.normalized(p: StoragePaths) -> StoragePaths {
+    let r = p.recordings_dir.trim()
+    let s = p.screenshots_dir.trim()
+    let w = p.whisper_dir.trim()
+    StoragePaths {
+        recordings_dir: if r.is_empty() { "recordings" } else { r },
+        screenshots_dir: if s.is_empty() { "screenshots" } else { s },
+        whisper_dir: if w.is_empty() { "whisper" } else { w },
+    }
+}
+
+@derive(Eq, Show)
+pub struct ScreenshotEntry {
+    pub id: std.Uuid
+    pub timestamp_label: str
+    pub filename: str
+    pub file_path: str
+    pub width: u32
+    pub height: u32
+}
+
+pub struct NodeStateSnapshot {
+    pub video_devices: Vec<CaptureDeviceInfo> = []
+    pub active_video_device: str = ""
+    pub audio_inputs: Vec<AudioDeviceInfo> = []
+    pub audio_outputs: Vec<AudioDeviceInfo> = []
+    pub active_audio_input: Option<str> = .None
+    pub active_audio_output: Option<str> = .None
+    pub audio_passthrough: bool = false
+    pub audio_gain: f32 = 1.0
+    pub audio_muted: bool = false
+    pub audio_peak_level: f32 = 0.0
+    pub talkback_input: Option<str> = .None
+    pub talkback_enabled: bool = false
+    pub talkback_push_to_talk: bool = false
+    pub talkback_live: bool = false
+    pub talkback_gain: f32 = 1.0
+    pub talkback_ducking: f32 = 0.5
+    pub talkback_peak_level: f32 = 0.0
+    pub monitor_output: Option<str> = .None
+    pub monitor_enabled: bool = false
+    pub monitor_gain: f32 = 1.0
+    pub monitor_muted: bool = false
+    pub talkback_output: Option<str> = .None
+    pub record_audio_input: Option<str> = .None
+    pub monitors: Vec<MonitorInfo> = []
+    pub projector_monitor_index: u64 = 0
+    pub projector_enabled: bool = false
+    pub projector_topmost: bool = true
+    pub confine_cursor_to_primary: bool = false
+    pub clean_feed_bypass: bool = false
+    pub local_windows: Vec<WindowInfo> = []
+    pub overlays: Vec<OverlaySpec> = []
+    pub telemetry: TelemetrySnapshot = TelemetrySnapshot {}
+    pub hot_record: HotRecordState = HotRecordState {}
+    pub storage_paths: StoragePaths = StoragePaths {}
+    pub screenshots: Vec<ScreenshotEntry> = []
+}
+
+pub enum ClientMessage {
+    Auth { token: str, client_name: str }
+    SelectVideoDevice { device_id: Option<str> }
+    SetAudioConfig {
+        input: Option<str>
+        output: Option<str>
+        passthrough: bool
+        gain: f32
+        muted: bool
+        monitor_output: Option<str>
+        monitor_enabled: bool
+        monitor_gain: f32
+        monitor_muted: bool
+    }
+    SetTalkbackConfig {
+        input: Option<str>
+        output: Option<str>
+        enabled: bool
+        push_to_talk: bool
+        gain: f32
+        ducking: f32
+    }
+    SetRecordAudioInput { input: Option<str> }
+    SetTalkbackPtt { held: bool }
+    SetProjector {
+        enabled: bool
+        monitor_index: u64
+        topmost: bool
+        confine_cursor_to_primary: bool
+    }
+    SetCleanFeedBypass { bypass: bool }
+    ToggleHotRecord
+    ToggleFullRecord
+    SetAutoFullRecord { enabled: bool }
+    SetWhisperConfig {
+        model_id: str
+        custom_model_path: Option<str>
+        language: str
+        use_cuda: bool
+        auto_transcribe: bool
+    }
+    DownloadWhisperModel { model_id: str }
+    DownloadWhisperRuntime { cuda: bool }
+    ClearTranscriptHistory
+    SetStoragePaths { paths: StoragePaths }
+    TakeScreenshot
+    RequestScreenshotData { id: std.Uuid, copy_to_clipboard: bool }
+    ClearScreenshotHistory
+    UpsertOverlay { spec: OverlaySpec }
+    RemoveOverlay { id: std.Uuid }
+    UploadImage { overlay_id: std.Uuid, png_or_jpeg: Vec<u8> }
+    PushLiveFrame { overlay_id: std.Uuid, width: u32, height: u32, jpeg_bytes: Vec<u8> }
+    StartLocalWindowCapture { overlay_id: std.Uuid, hwnd: i64 }
+    RefreshDevices
+    Ping { timestamp_ms: u64 }
+}
+
+pub enum ServerMessage {
+    AuthResult { ok: bool, error: Option<str> }
+    StateSnapshot { state: NodeStateSnapshot }
+    PreviewFrame { width: u32, height: u32, timestamp_ms: u64, jpeg_bytes: Vec<u8> }
+    ScreenshotData { entry: ScreenshotEntry, png_bytes: Vec<u8>, copy_to_clipboard: bool }
+    Pong { timestamp_ms: u64 }
+}
+
+@derive(Eq, Show)
+pub enum ProtocolError {
+    FrameTooLarge { len: u64 }
+    Truncated { at: u64 }
+    InvalidTag { tag: u8 }
+    InvalidUtf8 { at: u64 }
+    TrailingBytes { remaining: u64 }
+}

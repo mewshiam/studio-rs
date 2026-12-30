@@ -1,0 +1,134 @@
+// Dark graphite studio palette, external texture slot constants, and reusable ui.Style helpers.
+namespace studio_ui
+
+// 1-based external GPU slots (ui.ExternalSlot { raw: 0 } is reserved / invalid in pkg/ui).
+pub const MONITOR_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1u32 }
+pub const SCREENSHOT_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 2u32 }
+
+pub const BG_DARK: ui.Color = ui.Color.from_rgb(0x101216u32, 1.0)
+pub const SURFACE: ui.Color = ui.Color.from_rgb(0x171A21u32, 1.0)
+pub const CARD: ui.Color = ui.Color.from_rgb(0x1F242Du32, 1.0)
+pub const CARD_ALT: ui.Color = ui.Color.from_rgb(0x252B36u32, 1.0)
+pub const BORDER: ui.Color = ui.Color.from_rgb(0x2F3644u32, 1.0)
+pub const ACCENT: ui.Color = ui.Color.from_rgb(0x3B82F6u32, 1.0)
+pub const LIVE_RED: ui.Color = ui.Color.from_rgb(0xEF4444u32, 1.0)
+pub const AMBER: ui.Color = ui.Color.from_rgb(0xF59E0Bu32, 1.0)
+pub const GREEN: ui.Color = ui.Color.from_rgb(0x22C55Eu32, 1.0)
+pub const TEXT_MAIN: ui.Color = ui.Color.from_rgb(0xF3F4F6u32, 1.0)
+pub const TEXT_MUTED: ui.Color = ui.Color.from_rgb(0x9CA3AFu32, 1.0)
+
+pub fn insets_all(p: f32) -> ui.Insets {
+    ui.Insets { left: p, top: p, right: p, bottom: p, specified: true }
+}
+
+pub fn insets_xy(px: f32, py: f32) -> ui.Insets {
+    ui.Insets { left: px, top: py, right: px, bottom: py, specified: true }
+}
+
+pub fn panel_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(SURFACE),
+        border: .Some(BORDER),
+        border_w: 1.0,
+        pad: insets_all(10.0),
+    }
+}
+
+pub fn topbar_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(SURFACE),
+        border: .Some(BORDER),
+        border_w: 1.0,
+        pad: insets_xy(12.0, 8.0),
+    }
+}
+
+pub fn card_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(CARD),
+        border: .Some(BORDER),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: insets_all(10.0),
+    }
+}
+
+pub fn selected_layer_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(CARD_ALT),
+        border: .Some(ACCENT),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: insets_xy(8.0, 5.0),
+    }
+}
+
+pub fn locked_layer_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(CARD),
+        border: .Some(AMBER),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: insets_xy(8.0, 5.0),
+    }
+}
+
+pub fn layer_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(CARD),
+        border: .Some(BORDER),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: insets_xy(8.0, 5.0),
+    }
+}
+
+pub fn warning_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x3B2A12u32, 1.0)),
+        border: .Some(AMBER),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: insets_xy(8.0, 5.0),
+        color: .Some(AMBER),
+    }
+}
+
+pub fn pill_style(bg: ui.Color, fg: ui.Color) -> ui.Style {
+    ui.Style {
+        bg: .Some(bg),
+        radius: 999.0,
+        pad: insets_xy(8.0, 3.0),
+        color: .Some(fg),
+    }
+}
+
+pub fn section_title_style() -> ui.Style {
+    ui.Style {
+        color: .Some(TEXT_MAIN),
+        font: ui.Font { size_pt: 13.0 },
+    }
+}
+
+pub fn body_style() -> ui.Style {
+    ui.Style {
+        color: .Some(TEXT_MAIN),
+        font: ui.Font { size_pt: 12.0 },
+    }
+}
+
+pub fn muted_style() -> ui.Style {
+    ui.Style {
+        color: .Some(TEXT_MUTED),
+        font: ui.Font { size_pt: 11.0 },
+    }
+}
+
+pub fn monitor_frame_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x090A0Du32, 1.0)),
+        border: .Some(BORDER),
+        border_w: 1.0,
+        radius: 6.0,
+    }
+}

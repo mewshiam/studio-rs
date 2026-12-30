@@ -1,0 +1,807 @@
+// Safe typed Blood wrappers over the studio_win C23 ABI (Windows Win32/COM + Linux/macOS stub).
+namespace studio_win
+
+pub shareable extern service StudioWinFfi {
+    // Common / OS / Clipboard / WinHTTP / Process
+    fn init() -> u32 = "studio_win_init"
+    fn set_keep_awake(enable: u32) = "studio_win_set_keep_awake"
+    fn local_ips_json(mut out: [u8]) -> std.ffi.CSize = "studio_win_local_ips_json"
+    fn open_folder(path: [u8]) = "studio_win_open_folder"
+    fn relaunch_self() -> u32 = "studio_win_relaunch_self"
+    fn exe_dir(mut out: [u8]) -> std.ffi.CSize = "studio_win_exe_dir"
+    fn replace_exe_and_readme(staging_dir: [u8]) -> u32 = "studio_win_replace_exe_and_readme"
+    fn pick_folder(title: [u8], mut out: [u8]) -> std.ffi.CSize = "studio_win_pick_folder"
+    fn pick_file(title: [u8], ext_filter: [u8], mut out: [u8]) -> std.ffi.CSize = "studio_win_pick_file"
+
+    fn clipboard_get_text(mut out: [u8]) -> std.ffi.CSize = "studio_win_clipboard_get_text"
+    fn clipboard_set_text(text: [u8]) -> u32 = "studio_win_clipboard_set_text"
+    fn clipboard_set_rgba(rgba: [u8], w: u32, h: u32) -> u32 = "studio_win_clipboard_set_rgba"
+    fn clipboard_get_rgba(mut out: [u8], mut out_w: u32, mut out_h: u32) -> std.ffi.CSize = "studio_win_clipboard_get_rgba"
+
+    fn http_get(url: [u8], mut out: [u8], mut out_status: u32) -> std.ffi.CSize = "studio_win_http_get"
+    fn http_download_file(url: [u8], dest: [u8], expected_bytes: u64) -> u32 = "studio_win_http_download_file"
+    fn download_progress() -> f32 = "studio_win_download_progress"
+    fn http_post_local(port: u16, path: [u8], ctype: [u8], body: [u8], mut out: [u8], mut out_status: u32) -> std.ffi.CSize = "studio_win_http_post_local"
+
+    fn spawn_hidden(cmdline: [u8], workdir: [u8]) -> u64 = "studio_win_spawn_hidden"
+    fn process_alive(proc_handle: u64) -> u32 = "studio_win_process_alive"
+    fn kill_process(proc_handle: u64) = "studio_win_kill_process"
+
+    // Video capture
+    fn video_list_json(mut out: [u8]) -> std.ffi.CSize = "studio_win_video_list_json"
+    fn video_select(device_id: [u8]) -> u32 = "studio_win_video_select"
+    fn video_active_id(mut out: [u8]) -> std.ffi.CSize = "studio_win_video_active_id"
+    fn video_telemetry(mut out_fps: f32, mut out_w: u32, mut out_h: u32, mut out_locked: u32) = "studio_win_video_telemetry"
+    fn video_pixel_format(mut out: [u8]) -> std.ffi.CSize = "studio_win_video_pixel_format"
+    fn video_snapshot_rgba(mut out: [u8], mut out_w: u32, mut out_h: u32) -> std.ffi.CSize = "studio_win_video_snapshot_rgba"
+
+    // Audio engine
+    fn audio_inputs_json(mut out: [u8]) -> std.ffi.CSize = "studio_win_audio_inputs_json"
+    fn audio_outputs_json(mut out: [u8]) -> std.ffi.CSize = "studio_win_audio_outputs_json"
+    fn audio_configure(
+        input: [u8],
+        user1_out: [u8],
+        passthrough: u32,
+        gain: f32,
+        muted: u32,
+        mon_out: [u8],
+        mon_enabled: u32,
+        mon_gain: f32,
+        mon_muted: u32,
+    ) = "studio_win_audio_configure"
+    fn talkback_configure(
+        input: [u8],
+        output: [u8],
+        enabled: u32,
+        ptt_mode: u32,
+        gain: f32,
+        ducking: f32,
+    ) = "studio_win_talkback_configure"
+    fn talkback_set_ptt(held: u32) = "studio_win_talkback_set_ptt"
+    fn record_audio_input(input: [u8]) = "studio_win_record_audio_input"
+    fn audio_peaks(mut out_main_peak: f32, mut out_tb_peak: f32, mut out_tb_live: u32) = "studio_win_audio_peaks"
+
+    // Dual recorders
+    fn hot_rec_start(rec_dir: [u8], mut out_path: [u8], mut out_path_len: std.ffi.CSize) -> u32 = "studio_win_hot_rec_start"
+    fn hot_rec_stop() = "studio_win_hot_rec_stop"
+    fn hot_rec_active(mut out_elapsed: f32) -> u32 = "studio_win_hot_rec_active"
+    fn hot_rec_poll_done(
+        mut out_mp4: [u8],
+        mut out_mp4_len: std.ffi.CSize,
+        mut out_wav: [u8],
+        mut out_wav_len: std.ffi.CSize,
+        mut out_duration: f32,
+    ) -> u32 = "studio_win_hot_rec_poll_done"
+
+    fn full_rec_start(rec_dir: [u8], mut out_path: [u8], mut out_path_len: std.ffi.CSize) -> u32 = "studio_win_full_rec_start"
+    fn full_rec_stop() = "studio_win_full_rec_stop"
+    fn full_rec_active(mut out_elapsed: f32) -> u32 = "studio_win_full_rec_active"
+    fn full_rec_status(mut out: [u8]) -> std.ffi.CSize = "studio_win_full_rec_status"
+    fn full_rec_last_path(mut out: [u8]) -> std.ffi.CSize = "studio_win_full_rec_last_path"
+    fn full_rec_push_rgba(rgba: [u8], w: u32, h: u32) = "studio_win_full_rec_push_rgba"
+
+    // GPU compositor & Display 2 projector
+    fn monitors_json(mut out: [u8]) -> std.ffi.CSize = "studio_win_monitors_json"
+    fn comp_init() -> u32 = "studio_win_comp_init"
+    fn comp_set_overlays_json(json: [u8]) = "studio_win_comp_set_overlays_json"
+    fn comp_upload_overlay_rgba(id_hex: [u8], rgba: [u8], w: u32, h: u32) = "studio_win_comp_upload_overlay_rgba"
+    fn comp_remove_overlay(id_hex: [u8]) = "studio_win_comp_remove_overlay"
+    fn comp_set_projector(enabled: u32, monitor_index: u32, topmost: u32, hide_cursor: u32) = "studio_win_comp_set_projector"
+    fn comp_render(
+        clean_feed_bypass: u32,
+        zoom: f32,
+        pan_x: f32,
+        pan_y: f32,
+        mon_w: u32,
+        mon_h: u32,
+        mut mon_out: [u8],
+    ) -> u32 = "studio_win_comp_render"
+    fn comp_readback_unzoomed(
+        mut out: [u8],
+        max_w: u32,
+        max_h: u32,
+        mut out_w: u32,
+        mut out_h: u32,
+    ) -> std.ffi.CSize = "studio_win_comp_readback_unzoomed"
+
+    // Global hotkeys & cursor shield
+    fn hotkeys_update(
+        cf_vk: u32, cf_mods: u32,
+        tb_vk: u32, tb_mods: u32, tb_ptt: u32,
+        hr_vk: u32, hr_mods: u32,
+        paused: u32,
+    ) = "studio_win_hotkeys_update"
+    fn hotkeys_poll() -> u32 = "studio_win_hotkeys_poll"
+    fn hotkeys_status(mut out_cf_ok: u32, mut out_tb_ok: u32, mut out_hr_ok: u32) = "studio_win_hotkeys_status"
+    fn cursor_shield_update(
+        enabled: u32,
+        ex_l: i32, ex_t: i32, ex_r: i32, ex_b: i32,
+        has_excluded: u32,
+        allowed_rects: [i32],
+    ) = "studio_win_cursor_shield_update"
+
+    // Window capture
+    fn wincap_list_json(mut out: [u8]) -> std.ffi.CSize = "studio_win_wincap_list_json"
+    fn wincap_capture_rgba(
+        hwnd: i64, max_w: u32, max_h: u32,
+        mut out: [u8], mut out_w: u32, mut out_h: u32,
+    ) -> std.ffi.CSize = "studio_win_wincap_capture_rgba"
+}
+
+// ---- JSON wire structs for C shim payloads ----
+@derive(std.Json)
+priv struct VideoDevJson {
+    id: str = ""
+    name: str = ""
+    is_synthetic: bool = false
+}
+
+@derive(std.Json)
+priv struct AudioDevJson {
+    name: str = ""
+    is_default: bool = false
+}
+
+@derive(std.Json)
+priv struct MonitorJson {
+    index: u64 = 0u64
+    name: str = ""
+    x: i32 = 0i32
+    y: i32 = 0i32
+    width: u32 = 0u32
+    height: u32 = 0u32
+    is_primary: bool = false
+}
+
+@derive(std.Json)
+priv struct WindowJson {
+    hwnd: i64 = 0i64
+    title: str = ""
+    width: u32 = 0u32
+    height: u32 = 0u32
+}
+
+@derive(std.Json)
+priv struct OverlayFfiJson {
+    id: str = ""
+    kind: str = "image"
+    visible: bool = true
+    z_index: i32 = 0i32
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.2
+    h: f32 = 0.1
+    opacity: f32 = 1.0
+    color: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+    bg_color: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    font_size: f32 = 28.0
+    shadow: bool = true
+    text: str = ""
+}
+
+// ---- Public typed result structs ----
+@derive(Copy, Eq, Show)
+pub struct VideoTelemetry {
+    pub fps: f32
+    pub width: u32
+    pub height: u32
+    pub signal_locked: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioPeaks {
+    pub main_peak: f32
+    pub talkback_peak: f32
+    pub talkback_live: bool
+}
+
+@derive(Eq, Show)
+pub struct HotRecDone {
+    pub mp4_path: str
+    pub wav_path: str
+    pub duration_secs: f32
+}
+
+@derive(Eq, Show)
+pub struct RgbaFrame {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u32
+    pub body: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct HotkeyHealth {
+    pub clean_feed_ok: bool
+    pub talkback_ok: bool
+    pub hot_record_ok: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum HotkeyEvent {
+    None
+    ToggleCleanFeed
+    ToggleTalkback
+    TalkbackPttDown
+    TalkbackPttUp
+    ToggleHotRecord
+}
+
+// ---- Helpers ----
+priv fn str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn decode_utf8_prefix(buf: [u8], n: u64) -> str {
+    if n == 0u64 { return "" }
+    let limit = if n < buf.len() { n } else { buf.len() }
+    let slice: Vec<u8> = []
+    let i = 0u64
+    while i < limit {
+        slice.push(buf[i])
+        i += 1u64
+    }
+    try { std.text.from_utf8(slice)? } catch { _ => "" }
+}
+
+priv fn opt_str_val(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+priv fn bool_u32(b: bool) -> u32 {
+    if b { 1u32 } else { 0u32 }
+}
+
+priv fn u8_rgba_to_f32(c: [u8; 4]) -> Vec<f32> {
+    [
+        c[0].to_f32() / 255.0,
+        c[1].to_f32() / 255.0,
+        c[2].to_f32() / 255.0,
+        c[3].to_f32() / 255.0,
+    ]
+}
+
+// ---- Common / OS / Clipboard / HTTP / Process ----
+pub fn init() -> bool needs { StudioWinFfi } {
+    StudioWinFfi.init() != 0u32
+}
+
+pub fn set_keep_awake(enable: bool) needs { StudioWinFfi } {
+    StudioWinFfi.set_keep_awake(bool_u32(enable))
+}
+
+pub fn local_ips() -> Vec<str> needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let n = StudioWinFfi.local_ips_json(mut buf[0..buf.len()]).to_u64()
+    let json = decode_utf8_prefix(buf.view_of(), n)
+    try { std.json.decode<Vec<str>>(json)? } catch { _ => ["127.0.0.1"] }
+}
+
+pub fn open_folder(path: str) needs { StudioWinFfi } {
+    let b = str_bytes(path)
+    StudioWinFfi.open_folder(b.view_of())
+}
+
+pub fn relaunch_self() -> bool needs { StudioWinFfi } {
+    StudioWinFfi.relaunch_self() != 0u32
+}
+
+pub fn exe_dir() -> str needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let n = StudioWinFfi.exe_dir(mut buf[0..buf.len()]).to_u64()
+    decode_utf8_prefix(buf.view_of(), n)
+}
+
+pub fn replace_exe_and_readme(staging_dir: str) -> bool needs { StudioWinFfi } {
+    let b = str_bytes(staging_dir)
+    StudioWinFfi.replace_exe_and_readme(b.view_of()) != 0u32
+}
+
+pub fn pick_folder(title: str) -> Option<str> needs { StudioWinFfi } {
+    let tb = str_bytes(title)
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let n = StudioWinFfi.pick_folder(tb.view_of(), mut buf[0..buf.len()]).to_u64()
+    if n == 0u64 { return .None }
+    .Some(decode_utf8_prefix(buf.view_of(), n))
+}
+
+pub fn pick_file(title: str, ext_filter: str) -> Option<str> needs { StudioWinFfi } {
+    let tb = str_bytes(title)
+    let fb = str_bytes(ext_filter)
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let n = StudioWinFfi.pick_file(tb.view_of(), fb.view_of(), mut buf[0..buf.len()]).to_u64()
+    if n == 0u64 { return .None }
+    .Some(decode_utf8_prefix(buf.view_of(), n))
+}
+
+pub fn clipboard_get_text() -> str needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let n = StudioWinFfi.clipboard_get_text(mut buf[0..buf.len()]).to_u64()
+    decode_utf8_prefix(buf.view_of(), n)
+}
+
+pub fn clipboard_set_text(text: str) -> bool needs { StudioWinFfi } {
+    let tb = str_bytes(text)
+    StudioWinFfi.clipboard_set_text(tb.view_of()) != 0u32
+}
+
+pub fn clipboard_set_rgba(rgba: [u8], w: u32, h: u32) -> bool needs { StudioWinFfi } {
+    StudioWinFfi.clipboard_set_rgba(rgba, w, h) != 0u32
+}
+
+pub fn clipboard_get_rgba() -> Option<RgbaFrame> needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(16777216u64, 0u8)
+    let w = 0u32
+    let h = 0u32
+    let n = StudioWinFfi.clipboard_get_rgba(mut buf[0..buf.len()], mut w, mut h).to_u64()
+    if n == 0u64 || w == 0u32 || h == 0u32 { return .None }
+    buf.truncate(n)
+    .Some(RgbaFrame { width: w, height: h, pixels: move buf })
+}
+
+pub fn http_get(url: str, max_bytes: u64 = 4194304u64) -> HttpResponse needs { StudioWinFfi } {
+    let ub = str_bytes(url)
+    let buf: Vec<u8> = Vec.filled(max_bytes, 0u8)
+    let status = 0u32
+    let n = StudioWinFfi.http_get(ub.view_of(), mut buf[0..buf.len()], mut status).to_u64()
+    buf.truncate(n)
+    HttpResponse { status, body: move buf }
+}
+
+pub fn http_download_file(url: str, dest: str, expected_bytes: u64) -> bool needs { StudioWinFfi } {
+    let ub = str_bytes(url)
+    let db = str_bytes(dest)
+    StudioWinFfi.http_download_file(ub.view_of(), db.view_of(), expected_bytes) != 0u32
+}
+
+pub fn download_progress() -> f32 needs { StudioWinFfi } {
+    StudioWinFfi.download_progress()
+}
+
+pub fn http_post_local(port: u16, path: str, content_type: str, body: [u8]) -> HttpResponse needs { StudioWinFfi } {
+    let pb = str_bytes(path)
+    let cb = str_bytes(content_type)
+    let buf: Vec<u8> = Vec.filled(4194304u64, 0u8)
+    let status = 0u32
+    let n = StudioWinFfi.http_post_local(port, pb.view_of(), cb.view_of(), body, mut buf[0..buf.len()], mut status).to_u64()
+    buf.truncate(n)
+    HttpResponse { status, body: move buf }
+}
+
+pub fn spawn_hidden(cmdline: str, workdir: str) -> u64 needs { StudioWinFfi } {
+    let cb = str_bytes(cmdline)
+    let wb = str_bytes(workdir)
+    StudioWinFfi.spawn_hidden(cb.view_of(), wb.view_of())
+}
+
+pub fn process_alive(proc_handle: u64) -> bool needs { StudioWinFfi } {
+    StudioWinFfi.process_alive(proc_handle) != 0u32
+}
+
+pub fn kill_process(proc_handle: u64) needs { StudioWinFfi } {
+    StudioWinFfi.kill_process(proc_handle)
+}
+
+// ---- Video Capture ----
+pub fn list_video_devices() -> Vec<studio_protocol.CaptureDeviceInfo> needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(16384u64, 0u8)
+    let n = StudioWinFfi.video_list_json(mut buf[0..buf.len()]).to_u64()
+    let json = decode_utf8_prefix(buf.view_of(), n)
+    let raw: Vec<VideoDevJson> = try { std.json.decode<Vec<VideoDevJson>>(json)? } catch { _ => [] }
+    let out: Vec<studio_protocol.CaptureDeviceInfo> = []
+    for d in raw {
+        out.push(studio_protocol.CaptureDeviceInfo { id: d.id.clone(), name: d.name.clone(), is_synthetic: d.is_synthetic })
+    }
+    out
+}
+
+pub fn select_video_device(device_id: str) -> bool needs { StudioWinFfi } {
+    let db = str_bytes(device_id)
+    StudioWinFfi.video_select(db.view_of()) != 0u32
+}
+
+pub fn active_video_device() -> str needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(1024u64, 0u8)
+    let n = StudioWinFfi.video_active_id(mut buf[0..buf.len()]).to_u64()
+    decode_utf8_prefix(buf.view_of(), n)
+}
+
+pub fn video_telemetry() -> VideoTelemetry needs { StudioWinFfi } {
+    let fps = 0.0
+    let w = 0u32
+    let h = 0u32
+    let locked = 0u32
+    StudioWinFfi.video_telemetry(mut fps, mut w, mut h, mut locked)
+    VideoTelemetry { fps, width: w, height: h, signal_locked: locked != 0u32 }
+}
+
+pub fn video_pixel_format() -> str needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(64u64, 0u8)
+    let n = StudioWinFfi.video_pixel_format(mut buf[0..buf.len()]).to_u64()
+    decode_utf8_prefix(buf.view_of(), n)
+}
+
+pub fn video_snapshot_rgba() -> Option<RgbaFrame> needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(16777216u64, 0u8)
+    let w = 0u32
+    let h = 0u32
+    let n = StudioWinFfi.video_snapshot_rgba(mut buf[0..buf.len()], mut w, mut h).to_u64()
+    if n == 0u64 || w == 0u32 || h == 0u32 { return .None }
+    buf.truncate(n)
+    .Some(RgbaFrame { width: w, height: h, pixels: move buf })
+}
+
+// ---- Audio Engine ----
+pub fn list_audio_inputs() -> Vec<studio_protocol.AudioDeviceInfo> needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(32768u64, 0u8)
+    let n = StudioWinFfi.audio_inputs_json(mut buf[0..buf.len()]).to_u64()
+    let json = decode_utf8_prefix(buf.view_of(), n)
+    let raw: Vec<AudioDevJson> = try { std.json.decode<Vec<AudioDevJson>>(json)? } catch { _ => [] }
+    let out: Vec<studio_protocol.AudioDeviceInfo> = []
+    for d in raw {
+        out.push(studio_protocol.AudioDeviceInfo { name: d.name.clone(), is_default: d.is_default })
+    }
+    out
+}
+
+pub fn list_audio_outputs() -> Vec<studio_protocol.AudioDeviceInfo> needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(32768u64, 0u8)
+    let n = StudioWinFfi.audio_outputs_json(mut buf[0..buf.len()]).to_u64()
+    let json = decode_utf8_prefix(buf.view_of(), n)
+    let raw: Vec<AudioDevJson> = try { std.json.decode<Vec<AudioDevJson>>(json)? } catch { _ => [] }
+    let out: Vec<studio_protocol.AudioDeviceInfo> = []
+    for d in raw {
+        out.push(studio_protocol.AudioDeviceInfo { name: d.name.clone(), is_default: d.is_default })
+    }
+    out
+}
+
+pub fn configure_audio(
+    input: Option<str>,
+    user1_out: Option<str>,
+    passthrough: bool,
+    gain: f32,
+    muted: bool,
+    mon_out: Option<str>,
+    mon_enabled: bool,
+    mon_gain: f32,
+    mon_muted: bool,
+) needs { StudioWinFfi } {
+    let in_b = str_bytes(opt_str_val(input))
+    let u1_b = str_bytes(opt_str_val(user1_out))
+    let mn_b = str_bytes(opt_str_val(mon_out))
+    StudioWinFfi.audio_configure(
+        in_b.view_of(),
+        u1_b.view_of(),
+        bool_u32(passthrough),
+        gain,
+        bool_u32(muted),
+        mn_b.view_of(),
+        bool_u32(mon_enabled),
+        mon_gain,
+        bool_u32(mon_muted),
+    )
+}
+
+pub fn configure_talkback(
+    input: Option<str>,
+    output: Option<str>,
+    enabled: bool,
+    ptt_mode: bool,
+    gain: f32,
+    ducking: f32,
+) needs { StudioWinFfi } {
+    let in_b = str_bytes(opt_str_val(input))
+    let out_b = str_bytes(opt_str_val(output))
+    StudioWinFfi.talkback_configure(in_b.view_of(), out_b.view_of(), bool_u32(enabled), bool_u32(ptt_mode), gain, ducking)
+}
+
+pub fn set_talkback_ptt(held: bool) needs { StudioWinFfi } {
+    StudioWinFfi.talkback_set_ptt(bool_u32(held))
+}
+
+pub fn set_record_audio_input(input: Option<str>) needs { StudioWinFfi } {
+    let b = str_bytes(opt_str_val(input))
+    StudioWinFfi.record_audio_input(b.view_of())
+}
+
+pub fn audio_peaks() -> AudioPeaks needs { StudioWinFfi } {
+    let mp = 0.0
+    let tp = 0.0
+    let live = 0u32
+    StudioWinFfi.audio_peaks(mut mp, mut tp, mut live)
+    AudioPeaks { main_peak: mp, talkback_peak: tp, talkback_live: live != 0u32 }
+}
+
+// ---- Dual Recorders ----
+pub fn hot_rec_start(rec_dir: str) -> Option<str> needs { StudioWinFfi } {
+    let rb = str_bytes(rec_dir)
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let out_len = std.ffi.CSize.from_u64(0u64)
+    let ok = StudioWinFfi.hot_rec_start(rb.view_of(), mut buf[0..buf.len()], mut out_len)
+    if ok == 0u32 { return .None }
+    .Some(decode_utf8_prefix(buf.view_of(), out_len.to_u64()))
+}
+
+pub fn hot_rec_stop() needs { StudioWinFfi } {
+    StudioWinFfi.hot_rec_stop()
+}
+
+pub fn hot_rec_active() -> (bool, f32) needs { StudioWinFfi } {
+    let elapsed = 0.0
+    let active = StudioWinFfi.hot_rec_active(mut elapsed) != 0u32
+    (active, elapsed)
+}
+
+pub fn hot_rec_poll_done() -> Option<HotRecDone> needs { StudioWinFfi } {
+    let mp4: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let wav: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let mp4_len = std.ffi.CSize.from_u64(0u64)
+    let wav_len = std.ffi.CSize.from_u64(0u64)
+    let dur = 0.0
+    let ok = StudioWinFfi.hot_rec_poll_done(mut mp4[0..mp4.len()], mut mp4_len, mut wav[0..wav.len()], mut wav_len, mut dur)
+    if ok == 0u32 { return .None }
+    .Some(HotRecDone {
+        mp4_path: decode_utf8_prefix(mp4.view_of(), mp4_len.to_u64()),
+        wav_path: decode_utf8_prefix(wav.view_of(), wav_len.to_u64()),
+        duration_secs: dur,
+    })
+}
+
+pub fn full_rec_start(rec_dir: str) -> Option<str> needs { StudioWinFfi } {
+    let rb = str_bytes(rec_dir)
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let out_len = std.ffi.CSize.from_u64(0u64)
+    let ok = StudioWinFfi.full_rec_start(rb.view_of(), mut buf[0..buf.len()], mut out_len)
+    if ok == 0u32 { return .None }
+    .Some(decode_utf8_prefix(buf.view_of(), out_len.to_u64()))
+}
+
+pub fn full_rec_stop() needs { StudioWinFfi } {
+    StudioWinFfi.full_rec_stop()
+}
+
+pub fn full_rec_active() -> (bool, f32) needs { StudioWinFfi } {
+    let elapsed = 0.0
+    let active = StudioWinFfi.full_rec_active(mut elapsed) != 0u32
+    (active, elapsed)
+}
+
+pub fn full_rec_status() -> str needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let n = StudioWinFfi.full_rec_status(mut buf[0..buf.len()]).to_u64()
+    decode_utf8_prefix(buf.view_of(), n)
+}
+
+pub fn full_rec_last_path() -> str needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let n = StudioWinFfi.full_rec_last_path(mut buf[0..buf.len()]).to_u64()
+    decode_utf8_prefix(buf.view_of(), n)
+}
+
+pub fn full_rec_push_rgba(rgba: [u8], w: u32, h: u32) needs { StudioWinFfi } {
+    StudioWinFfi.full_rec_push_rgba(rgba, w, h)
+}
+
+// ---- Compositor & Display 2 Projector ----
+pub fn list_monitors() -> Vec<studio_protocol.MonitorInfo> needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(16384u64, 0u8)
+    let n = StudioWinFfi.monitors_json(mut buf[0..buf.len()]).to_u64()
+    let json = decode_utf8_prefix(buf.view_of(), n)
+    let raw: Vec<MonitorJson> = try { std.json.decode<Vec<MonitorJson>>(json)? } catch { _ => [] }
+    let out: Vec<studio_protocol.MonitorInfo> = []
+    for m in raw {
+        out.push(studio_protocol.MonitorInfo {
+            index: m.index,
+            name: m.name.clone(),
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
+            is_primary: m.is_primary,
+        })
+    }
+    out
+}
+
+pub fn comp_init() -> bool needs { StudioWinFfi } {
+    StudioWinFfi.comp_init() != 0u32
+}
+
+pub fn comp_set_overlays(overlays: [studio_protocol.OverlaySpec]) needs { StudioWinFfi } {
+    let items: Vec<OverlayFfiJson> = []
+    for ov in overlays {
+        let kind_s = "image"
+        let color: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+        let bg: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+        let fsize = 28.0
+        let text = ""
+        match ov.kind {
+            .Text { content, font_size, text_color, bg_color, .. } => {
+                kind_s = "text"
+                text = content.clone()
+                fsize = font_size
+                color = u8_rgba_to_f32(text_color)
+                bg = u8_rgba_to_f32(bg_color)
+            },
+            .Image { .. } => {
+                kind_s = "image"
+            },
+            .LiveWindow { .. } => {
+                kind_s = "window"
+            },
+        }
+        items.push(OverlayFfiJson {
+            id: ov.id.text(),
+            kind: kind_s,
+            visible: ov.transform.visible && ov.transform.show_on_projector,
+            z_index: ov.transform.z_index,
+            x: ov.transform.x,
+            y: ov.transform.y,
+            w: ov.transform.width,
+            h: ov.transform.height,
+            opacity: ov.transform.opacity,
+            color,
+            bg_color: bg,
+            font_size: fsize,
+            shadow: true,
+            text,
+        })
+    }
+    let json = std.json.encode(items)
+    let jb = str_bytes(json)
+    StudioWinFfi.comp_set_overlays_json(jb.view_of())
+}
+
+pub fn comp_upload_overlay_rgba(id: std.Uuid, rgba: [u8], w: u32, h: u32) needs { StudioWinFfi } {
+    let hb = str_bytes(id.text())
+    StudioWinFfi.comp_upload_overlay_rgba(hb.view_of(), rgba, w, h)
+}
+
+pub fn comp_remove_overlay(id: std.Uuid) needs { StudioWinFfi } {
+    let hb = str_bytes(id.text())
+    StudioWinFfi.comp_remove_overlay(hb.view_of())
+}
+
+pub fn comp_set_projector(enabled: bool, monitor_index: u64, topmost: bool, hide_cursor: bool) needs { StudioWinFfi } {
+    StudioWinFfi.comp_set_projector(bool_u32(enabled), monitor_index.to_u32(), bool_u32(topmost), bool_u32(hide_cursor))
+}
+
+pub fn comp_render(
+    clean_feed_bypass: bool,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    mon_w: u32,
+    mon_h: u32,
+    mut mon_out: [u8],
+) -> bool needs { StudioWinFfi } {
+    StudioWinFfi.comp_render(bool_u32(clean_feed_bypass), zoom, pan_x, pan_y, mon_w, mon_h, mut mon_out) != 0u32
+}
+
+pub fn comp_readback_unzoomed(max_w: u32, max_h: u32) -> Option<RgbaFrame> needs { StudioWinFfi } {
+    let cap = max_w.to_u64() * max_h.to_u64() * 4u64
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let w = 0u32
+    let h = 0u32
+    let n = StudioWinFfi.comp_readback_unzoomed(mut buf[0..buf.len()], max_w, max_h, mut w, mut h).to_u64()
+    if n == 0u64 || w == 0u32 || h == 0u32 { return .None }
+    buf.truncate(n)
+    .Some(RgbaFrame { width: w, height: h, pixels: move buf })
+}
+
+// ---- Global Hotkeys & Display 2 Cursor Shield ----
+pub fn vk_from_key_name(key: str) -> u32 {
+    let k = key.trim()
+    let norm = k.clone()
+    if k.len() >= 2 && k.len() <= 3 && k.byte(0) == 'f' {
+        let rest = k[1..k.len()]
+        norm = "F${rest}"
+    }
+    let b = studio_protocol.HotkeyBinding { key: norm }
+    match b.to_win32_vk() {
+        .Some(vk) => vk,
+        .None => 0u32,
+    }
+}
+
+pub fn mods_from_binding(b: studio_protocol.HotkeyBinding) -> u32 {
+    let m = 0u32
+    if b.alt { m = m | 0x0001u32 }
+    if b.ctrl { m = m | 0x0002u32 }
+    if b.shift { m = m | 0x0004u32 }
+    m
+}
+
+pub fn hotkeys_update(
+    clean_feed: Option<studio_protocol.HotkeyBinding>,
+    talkback: Option<studio_protocol.HotkeyBinding>,
+    talkback_ptt: bool,
+    hot_record: Option<studio_protocol.HotkeyBinding>,
+    paused: bool,
+) needs { StudioWinFfi } {
+    let (cf_vk, cf_m) = match clean_feed {
+        .Some(b) => (vk_from_key_name(b.key), mods_from_binding(b)),
+        .None => (0u32, 0u32),
+    }
+    let (tb_vk, tb_m) = match talkback {
+        .Some(b) => (vk_from_key_name(b.key), mods_from_binding(b)),
+        .None => (0u32, 0u32),
+    }
+    let (hr_vk, hr_m) = match hot_record {
+        .Some(b) => (vk_from_key_name(b.key), mods_from_binding(b)),
+        .None => (0u32, 0u32),
+    }
+    StudioWinFfi.hotkeys_update(cf_vk, cf_m, tb_vk, tb_m, bool_u32(talkback_ptt), hr_vk, hr_m, bool_u32(paused))
+}
+
+pub fn hotkeys_poll() -> HotkeyEvent needs { StudioWinFfi } {
+    match StudioWinFfi.hotkeys_poll() {
+        1u32 => .ToggleCleanFeed,
+        2u32 => .ToggleTalkback,
+        3u32 => .TalkbackPttDown,
+        4u32 => .TalkbackPttUp,
+        5u32 => .ToggleHotRecord,
+        _ => .None,
+    }
+}
+
+pub fn hotkeys_status() -> HotkeyHealth needs { StudioWinFfi } {
+    let cf = 0u32
+    let tb = 0u32
+    let hr = 0u32
+    StudioWinFfi.hotkeys_status(mut cf, mut tb, mut hr)
+    HotkeyHealth { clean_feed_ok: cf != 0u32, talkback_ok: tb != 0u32, hot_record_ok: hr != 0u32 }
+}
+
+pub fn cursor_shield_update(
+    enabled: bool,
+    excluded: Option<(i32, i32, i32, i32)>,
+    allowed: [(i32, i32, i32, i32)],
+) needs { StudioWinFfi } {
+    let (has_ex, el, et, er, eb) = match excluded {
+        .Some((l, t, r, b)) => (1u32, l, t, r, b),
+        .None => (0u32, 0i32, 0i32, 0i32, 0i32),
+    }
+    let flat: Vec<i32> = []
+    for r in allowed {
+        let (l, t, ri, b) = r
+        flat.push(l)
+        flat.push(t)
+        flat.push(ri)
+        flat.push(b)
+    }
+    StudioWinFfi.cursor_shield_update(bool_u32(enabled), el, et, er, eb, has_ex, flat.view_of())
+}
+
+// ---- Window Capture ----
+pub fn list_windows() -> Vec<studio_protocol.WindowInfo> needs { StudioWinFfi } {
+    let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let n = StudioWinFfi.wincap_list_json(mut buf[0..buf.len()]).to_u64()
+    let json = decode_utf8_prefix(buf.view_of(), n)
+    let raw: Vec<WindowJson> = try { std.json.decode<Vec<WindowJson>>(json)? } catch { _ => [] }
+    let out: Vec<studio_protocol.WindowInfo> = []
+    for w in raw {
+        out.push(studio_protocol.WindowInfo { hwnd: w.hwnd, title: w.title.clone(), width: w.width, height: w.height })
+    }
+    out
+}
+
+pub fn capture_window_rgba(hwnd: i64, max_w: u32, max_h: u32) -> Option<RgbaFrame> needs { StudioWinFfi } {
+    let cap = max_w.to_u64() * max_h.to_u64() * 4u64
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let w = 0u32
+    let h = 0u32
+    let n = StudioWinFfi.wincap_capture_rgba(hwnd, max_w, max_h, mut buf[0..buf.len()], mut w, mut h).to_u64()
+    if n == 0u64 || w == 0u32 || h == 0u32 { return .None }
+    buf.truncate(n)
+    .Some(RgbaFrame { width: w, height: h, pixels: move buf })
+}

@@ -1,0 +1,777 @@
+// Deterministic little-endian binary wire codec for studio_protocol frames.
+// Frame layout: [u32_le payload_len] [payload bytes], capped at MAX_FRAME_SIZE (32 MiB).
+namespace studio_protocol
+
+pub struct Reader {
+    pos: u64 = 0u64
+}
+
+pub fn put_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn put_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v)
+}
+
+pub fn put_i32(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_le(v.to_u32())
+}
+
+pub fn put_u64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64_le(v)
+}
+
+pub fn put_i64(mut b: std.bytes.Bytes, v: i64) {
+    b.push_u64_le(v.to_u64())
+}
+
+pub fn put_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(v.to_bits())
+}
+
+pub fn put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+pub fn put_bytes(mut b: std.bytes.Bytes, raw: [u8]) {
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw)
+}
+
+pub fn put_opt_str(mut b: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => {
+            b.push_byte(1u8)
+            put_str(mut b, s)
+        },
+        .None => b.push_byte(0u8),
+    }
+}
+
+pub fn put_uuid(mut b: std.bytes.Bytes, id: std.Uuid) {
+    b.push_u64_le(id.hi)
+    b.push_u64_le(id.lo)
+}
+
+pub fn put_rgba(mut b: std.bytes.Bytes, c: [u8; 4]) {
+    b.push_byte(c[0])
+    b.push_byte(c[1])
+    b.push_byte(c[2])
+    b.push_byte(c[3])
+}
+
+pub fn get_u8(data: [u8], mut r: Reader) -> u8 fails { ProtocolError } {
+    if r.pos >= data.len() { fail ProtocolError.Truncated { at: r.pos } }
+    let v = data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+pub fn get_bool(data: [u8], mut r: Reader) -> bool fails { ProtocolError } {
+    let b = get_u8(data, mut r)?
+    if b == 0u8 { false } else if b == 1u8 { true } else { fail ProtocolError.InvalidTag { tag: b } }
+}
+
+pub fn get_u32(data: [u8], mut r: Reader) -> u32 fails { ProtocolError } {
+    if r.pos + 4u64 > data.len() { fail ProtocolError.Truncated { at: r.pos } }
+    let v = std.bytes.load_u32_le(data, r.pos)
+    r.pos += 4u64
+    v
+}
+
+pub fn get_i32(data: [u8], mut r: Reader) -> i32 fails { ProtocolError } {
+    get_u32(data, mut r)?.to_i32()
+}
+
+pub fn get_u64(data: [u8], mut r: Reader) -> u64 fails { ProtocolError } {
+    if r.pos + 8u64 > data.len() { fail ProtocolError.Truncated { at: r.pos } }
+    let v = std.bytes.load_u64_le(data, r.pos)
+    r.pos += 8u64
+    v
+}
+
+pub fn get_i64(data: [u8], mut r: Reader) -> i64 fails { ProtocolError } {
+    get_u64(data, mut r)?.to_i64()
+}
+
+pub fn get_f32(data: [u8], mut r: Reader) -> f32 fails { ProtocolError } {
+    f32.from_bits(get_u32(data, mut r)?)
+}
+
+pub fn get_bytes(data: [u8], mut r: Reader) -> Vec<u8> fails { ProtocolError } {
+    let n = get_u32(data, mut r)?.to_u64()
+    if n > MAX_FRAME_SIZE || r.pos + n > data.len() { fail ProtocolError.Truncated { at: r.pos } }
+    let out = data[r.pos..r.pos + n].to_vec()
+    r.pos += n
+    out
+}
+
+pub fn get_str(data: [u8], mut r: Reader) -> str fails { ProtocolError } {
+    let raw = get_bytes(data, mut r)?
+    try { std.text.from_utf8(raw)? } catch { e => fail ProtocolError.InvalidUtf8 { at: e.at } }
+}
+
+pub fn get_opt_str(data: [u8], mut r: Reader) -> Option<str> fails { ProtocolError } {
+    let tag = get_u8(data, mut r)?
+    match tag {
+        0u8 => .None,
+        1u8 => .Some(get_str(data, mut r)?),
+        other => fail ProtocolError.InvalidTag { tag: other },
+    }
+}
+
+pub fn get_uuid(data: [u8], mut r: Reader) -> std.Uuid fails { ProtocolError } {
+    let hi = get_u64(data, mut r)?
+    let lo = get_u64(data, mut r)?
+    std.Uuid { hi, lo }
+}
+
+pub fn get_rgba(data: [u8], mut r: Reader) -> [u8; 4] fails { ProtocolError } {
+    let a = get_u8(data, mut r)?
+    let b = get_u8(data, mut r)?
+    let c = get_u8(data, mut r)?
+    let d = get_u8(data, mut r)?
+    [a, b, c, d]
+}
+
+pub fn put_overlay(mut b: std.bytes.Bytes, o: OverlaySpec) {
+    put_uuid(mut b, o.id)
+    put_str(mut b, o.name)
+    match o.kind {
+        .Text { content, font_size, text_color, bg_color, padding, align } => {
+            b.push_byte(0u8)
+            put_str(mut b, content)
+            put_f32(mut b, font_size)
+            put_rgba(mut b, text_color)
+            put_rgba(mut b, bg_color)
+            put_f32(mut b, padding)
+            let a_tag = match align { .Auto => 0u8, .Left => 1u8, .Center => 2u8, .Right => 3u8 }
+            b.push_byte(a_tag)
+        },
+        .Image { name, width, height } => {
+            b.push_byte(1u8)
+            put_str(mut b, name)
+            put_u32(mut b, width)
+            put_u32(mut b, height)
+        },
+        .LiveWindow { source_label, origin } => {
+            b.push_byte(2u8)
+            put_str(mut b, source_label)
+            b.push_byte(match origin { .LocalNode => 0u8, .RemoteOperator => 1u8 })
+        },
+    }
+    put_f32(mut b, o.transform.x)
+    put_f32(mut b, o.transform.y)
+    put_f32(mut b, o.transform.width)
+    put_f32(mut b, o.transform.height)
+    put_f32(mut b, o.transform.crop[0])
+    put_f32(mut b, o.transform.crop[1])
+    put_f32(mut b, o.transform.crop[2])
+    put_f32(mut b, o.transform.crop[3])
+    put_f32(mut b, o.transform.opacity)
+    put_i32(mut b, o.transform.z_index)
+    put_bool(mut b, o.transform.visible)
+    put_bool(mut b, o.transform.show_on_projector)
+    put_bool(mut b, o.transform.locked)
+}
+
+pub fn get_overlay(data: [u8], mut r: Reader) -> OverlaySpec fails { ProtocolError } {
+    let id = get_uuid(data, mut r)?
+    let name = get_str(data, mut r)?
+    let ktag = get_u8(data, mut r)?
+    let kind: OverlayKind = match ktag {
+        0u8 => {
+            let content = get_str(data, mut r)?
+            let font_size = get_f32(data, mut r)?
+            let text_color = get_rgba(data, mut r)?
+            let bg_color = get_rgba(data, mut r)?
+            let padding = get_f32(data, mut r)?
+            let atag = get_u8(data, mut r)?
+            let align: TextAlign = match atag {
+                0u8 => .Auto,
+                1u8 => .Left,
+                2u8 => .Center,
+                3u8 => .Right,
+                other => fail ProtocolError.InvalidTag { tag: other },
+            }
+            .Text { content, font_size, text_color, bg_color, padding, align }
+        },
+        1u8 => {
+            let img_name = get_str(data, mut r)?
+            let width = get_u32(data, mut r)?
+            let height = get_u32(data, mut r)?
+            .Image { name: img_name, width, height }
+        },
+        2u8 => {
+            let source_label = get_str(data, mut r)?
+            let otag = get_u8(data, mut r)?
+            let origin: WindowOrigin = match otag {
+                0u8 => .LocalNode,
+                1u8 => .RemoteOperator,
+                other => fail ProtocolError.InvalidTag { tag: other },
+            }
+            .LiveWindow { source_label, origin }
+        },
+        other => fail ProtocolError.InvalidTag { tag: other },
+    }
+    let transform = OverlayTransform {
+        x: get_f32(data, mut r)?,
+        y: get_f32(data, mut r)?,
+        width: get_f32(data, mut r)?,
+        height: get_f32(data, mut r)?,
+        crop: [get_f32(data, mut r)?, get_f32(data, mut r)?, get_f32(data, mut r)?, get_f32(data, mut r)?],
+        opacity: get_f32(data, mut r)?,
+        z_index: get_i32(data, mut r)?,
+        visible: get_bool(data, mut r)?,
+        show_on_projector: get_bool(data, mut r)?,
+        locked: get_bool(data, mut r)?,
+    }
+    OverlaySpec { id, name, kind, transform }
+}
+
+pub fn put_storage_paths(mut b: std.bytes.Bytes, p: StoragePaths) {
+    put_str(mut b, p.recordings_dir)
+    put_str(mut b, p.screenshots_dir)
+    put_str(mut b, p.whisper_dir)
+}
+
+pub fn get_storage_paths(data: [u8], mut r: Reader) -> StoragePaths fails { ProtocolError } {
+    StoragePaths {
+        recordings_dir: get_str(data, mut r)?,
+        screenshots_dir: get_str(data, mut r)?,
+        whisper_dir: get_str(data, mut r)?,
+    }
+}
+
+pub fn put_screenshot_entry(mut b: std.bytes.Bytes, s: ScreenshotEntry) {
+    put_uuid(mut b, s.id)
+    put_str(mut b, s.timestamp_label)
+    put_str(mut b, s.filename)
+    put_str(mut b, s.file_path)
+    put_u32(mut b, s.width)
+    put_u32(mut b, s.height)
+}
+
+pub fn get_screenshot_entry(data: [u8], mut r: Reader) -> ScreenshotEntry fails { ProtocolError } {
+    ScreenshotEntry {
+        id: get_uuid(data, mut r)?,
+        timestamp_label: get_str(data, mut r)?,
+        filename: get_str(data, mut r)?,
+        file_path: get_str(data, mut r)?,
+        width: get_u32(data, mut r)?,
+        height: get_u32(data, mut r)?,
+    }
+}
+
+pub fn put_transcript(mut b: std.bytes.Bytes, t: TranscriptEntry) {
+    put_uuid(mut b, t.id)
+    put_str(mut b, t.timestamp_label)
+    put_str(mut b, t.mp4_path)
+    put_str(mut b, t.txt_path)
+    put_str(mut b, t.text)
+    put_str(mut b, t.model_id)
+    put_str(mut b, t.backend_used)
+    put_f32(mut b, t.duration_secs)
+}
+
+pub fn get_transcript(data: [u8], mut r: Reader) -> TranscriptEntry fails { ProtocolError } {
+    TranscriptEntry {
+        id: get_uuid(data, mut r)?,
+        timestamp_label: get_str(data, mut r)?,
+        mp4_path: get_str(data, mut r)?,
+        txt_path: get_str(data, mut r)?,
+        text: get_str(data, mut r)?,
+        model_id: get_str(data, mut r)?,
+        backend_used: get_str(data, mut r)?,
+        duration_secs: get_f32(data, mut r)?,
+    }
+}
+
+pub fn put_hot_record(mut b: std.bytes.Bytes, h: HotRecordState) {
+    put_bool(mut b, h.recording)
+    put_f32(mut b, h.recording_elapsed_secs)
+    put_bool(mut b, h.transcribing)
+    put_str(mut b, h.whisper_status)
+    put_str(mut b, h.active_backend)
+    put_bool(mut b, h.cuda_runtime_installed)
+    put_bool(mut b, h.cpu_runtime_installed)
+    put_bool(mut b, h.downloading)
+    put_str(mut b, h.download_label)
+    put_f32(mut b, h.download_progress)
+    put_str(mut b, h.selected_model_id)
+    put_opt_str(mut b, h.custom_model_path)
+    put_str(mut b, h.whisper_language)
+    put_bool(mut b, h.whisper_use_cuda)
+    put_bool(mut b, h.auto_transcribe)
+    put_u32(mut b, h.models.len().to_u32())
+    for m in h.models {
+        put_str(mut b, m.id)
+        put_str(mut b, m.label)
+        put_str(mut b, m.filename)
+        put_u32(mut b, m.size_mb)
+        put_bool(mut b, m.installed)
+    }
+    match h.latest_transcript {
+        .Some(t) => {
+            b.push_byte(1u8)
+            put_transcript(mut b, t)
+        },
+        .None => b.push_byte(0u8),
+    }
+    put_u32(mut b, h.recent_transcripts.len().to_u32())
+    for t in h.recent_transcripts {
+        put_transcript(mut b, t)
+    }
+    put_bool(mut b, h.full_recording)
+    put_f32(mut b, h.full_recording_elapsed_secs)
+    put_bool(mut b, h.auto_full_record)
+    put_str(mut b, h.full_recording_status)
+    put_opt_str(mut b, h.full_recording_last_path)
+}
+
+pub fn get_hot_record(data: [u8], mut r: Reader) -> HotRecordState fails { ProtocolError } {
+    let recording = get_bool(data, mut r)?
+    let recording_elapsed_secs = get_f32(data, mut r)?
+    let transcribing = get_bool(data, mut r)?
+    let whisper_status = get_str(data, mut r)?
+    let active_backend = get_str(data, mut r)?
+    let cuda_runtime_installed = get_bool(data, mut r)?
+    let cpu_runtime_installed = get_bool(data, mut r)?
+    let downloading = get_bool(data, mut r)?
+    let download_label = get_str(data, mut r)?
+    let download_progress = get_f32(data, mut r)?
+    let selected_model_id = get_str(data, mut r)?
+    let custom_model_path = get_opt_str(data, mut r)?
+    let whisper_language = get_str(data, mut r)?
+    let whisper_use_cuda = get_bool(data, mut r)?
+    let auto_transcribe = get_bool(data, mut r)?
+    let mcount = get_u32(data, mut r)?.to_u64()
+    let models: Vec<WhisperModelInfo> = Vec.with_capacity(mcount)
+    for _ in 0..mcount {
+        let id = get_str(data, mut r)?
+        let label = get_str(data, mut r)?
+        let filename = get_str(data, mut r)?
+        let size_mb = get_u32(data, mut r)?
+        let installed = get_bool(data, mut r)?
+        models.push(WhisperModelInfo { id, label, filename, size_mb, installed })
+    }
+    let ltag = get_u8(data, mut r)?
+    let latest_transcript: Option<TranscriptEntry> = match ltag {
+        0u8 => .None,
+        1u8 => .Some(get_transcript(data, mut r)?),
+        other => fail ProtocolError.InvalidTag { tag: other },
+    }
+    let rcount = get_u32(data, mut r)?.to_u64()
+    let recent_transcripts: Vec<TranscriptEntry> = Vec.with_capacity(rcount)
+    for _ in 0..rcount {
+        recent_transcripts.push(get_transcript(data, mut r)?)
+    }
+    let full_recording = get_bool(data, mut r)?
+    let full_recording_elapsed_secs = get_f32(data, mut r)?
+    let auto_full_record = get_bool(data, mut r)?
+    let full_recording_status = get_str(data, mut r)?
+    let full_recording_last_path = get_opt_str(data, mut r)?
+    HotRecordState {
+        recording, recording_elapsed_secs, transcribing, whisper_status, active_backend,
+        cuda_runtime_installed, cpu_runtime_installed, downloading, download_label,
+        download_progress, selected_model_id, custom_model_path, whisper_language,
+        whisper_use_cuda, auto_transcribe, models, latest_transcript, recent_transcripts,
+        full_recording, full_recording_elapsed_secs, auto_full_record,
+        full_recording_status, full_recording_last_path,
+    }
+}
+
+pub fn put_snapshot(mut b: std.bytes.Bytes, s: NodeStateSnapshot) {
+    put_u32(mut b, s.video_devices.len().to_u32())
+    for d in s.video_devices {
+        put_str(mut b, d.id)
+        put_str(mut b, d.name)
+        put_bool(mut b, d.is_synthetic)
+    }
+    put_str(mut b, s.active_video_device)
+    put_u32(mut b, s.audio_inputs.len().to_u32())
+    for d in s.audio_inputs { put_str(mut b, d.name); put_bool(mut b, d.is_default) }
+    put_u32(mut b, s.audio_outputs.len().to_u32())
+    for d in s.audio_outputs { put_str(mut b, d.name); put_bool(mut b, d.is_default) }
+    put_opt_str(mut b, s.active_audio_input)
+    put_opt_str(mut b, s.active_audio_output)
+    put_bool(mut b, s.audio_passthrough)
+    put_f32(mut b, s.audio_gain)
+    put_bool(mut b, s.audio_muted)
+    put_f32(mut b, s.audio_peak_level)
+    put_opt_str(mut b, s.talkback_input)
+    put_bool(mut b, s.talkback_enabled)
+    put_bool(mut b, s.talkback_push_to_talk)
+    put_bool(mut b, s.talkback_live)
+    put_f32(mut b, s.talkback_gain)
+    put_f32(mut b, s.talkback_ducking)
+    put_f32(mut b, s.talkback_peak_level)
+    put_opt_str(mut b, s.monitor_output)
+    put_bool(mut b, s.monitor_enabled)
+    put_f32(mut b, s.monitor_gain)
+    put_bool(mut b, s.monitor_muted)
+    put_opt_str(mut b, s.talkback_output)
+    put_opt_str(mut b, s.record_audio_input)
+    put_u32(mut b, s.monitors.len().to_u32())
+    for m in s.monitors {
+        put_u64(mut b, m.index)
+        put_str(mut b, m.name)
+        put_i32(mut b, m.x)
+        put_i32(mut b, m.y)
+        put_u32(mut b, m.width)
+        put_u32(mut b, m.height)
+        put_bool(mut b, m.is_primary)
+    }
+    put_u64(mut b, s.projector_monitor_index)
+    put_bool(mut b, s.projector_enabled)
+    put_bool(mut b, s.projector_topmost)
+    put_bool(mut b, s.confine_cursor_to_primary)
+    put_bool(mut b, s.clean_feed_bypass)
+    put_u32(mut b, s.local_windows.len().to_u32())
+    for w in s.local_windows {
+        put_i64(mut b, w.hwnd)
+        put_str(mut b, w.title)
+        put_u32(mut b, w.width)
+        put_u32(mut b, w.height)
+    }
+    put_u32(mut b, s.overlays.len().to_u32())
+    for o in s.overlays { put_overlay(mut b, o) }
+    put_f32(mut b, s.telemetry.capture_fps)
+    put_f32(mut b, s.telemetry.render_fps)
+    put_u32(mut b, s.telemetry.capture_width)
+    put_u32(mut b, s.telemetry.capture_height)
+    put_str(mut b, s.telemetry.pixel_format)
+    put_f32(mut b, s.telemetry.frame_latency_ms)
+    put_bool(mut b, s.telemetry.signal_locked)
+    put_u64(mut b, s.telemetry.connected_operators)
+    put_hot_record(mut b, s.hot_record)
+    put_storage_paths(mut b, s.storage_paths)
+    put_u32(mut b, s.screenshots.len().to_u32())
+    for sc in s.screenshots { put_screenshot_entry(mut b, sc) }
+}
+
+pub fn get_snapshot(data: [u8], mut r: Reader) -> NodeStateSnapshot fails { ProtocolError } {
+    let vcount = get_u32(data, mut r)?.to_u64()
+    let video_devices: Vec<CaptureDeviceInfo> = Vec.with_capacity(vcount)
+    for _ in 0..vcount {
+        let id = get_str(data, mut r)?
+        let name = get_str(data, mut r)?
+        let is_synthetic = get_bool(data, mut r)?
+        video_devices.push(CaptureDeviceInfo { id, name, is_synthetic })
+    }
+    let active_video_device = get_str(data, mut r)?
+    let aic = get_u32(data, mut r)?.to_u64()
+    let audio_inputs: Vec<AudioDeviceInfo> = Vec.with_capacity(aic)
+    for _ in 0..aic {
+        let name = get_str(data, mut r)?
+        let is_default = get_bool(data, mut r)?
+        audio_inputs.push(AudioDeviceInfo { name, is_default })
+    }
+    let aoc = get_u32(data, mut r)?.to_u64()
+    let audio_outputs: Vec<AudioDeviceInfo> = Vec.with_capacity(aoc)
+    for _ in 0..aoc {
+        let name = get_str(data, mut r)?
+        let is_default = get_bool(data, mut r)?
+        audio_outputs.push(AudioDeviceInfo { name, is_default })
+    }
+    let active_audio_input = get_opt_str(data, mut r)?
+    let active_audio_output = get_opt_str(data, mut r)?
+    let audio_passthrough = get_bool(data, mut r)?
+    let audio_gain = get_f32(data, mut r)?
+    let audio_muted = get_bool(data, mut r)?
+    let audio_peak_level = get_f32(data, mut r)?
+    let talkback_input = get_opt_str(data, mut r)?
+    let talkback_enabled = get_bool(data, mut r)?
+    let talkback_push_to_talk = get_bool(data, mut r)?
+    let talkback_live = get_bool(data, mut r)?
+    let talkback_gain = get_f32(data, mut r)?
+    let talkback_ducking = get_f32(data, mut r)?
+    let talkback_peak_level = get_f32(data, mut r)?
+    let monitor_output = get_opt_str(data, mut r)?
+    let monitor_enabled = get_bool(data, mut r)?
+    let monitor_gain = get_f32(data, mut r)?
+    let monitor_muted = get_bool(data, mut r)?
+    let talkback_output = get_opt_str(data, mut r)?
+    let record_audio_input = get_opt_str(data, mut r)?
+    let mc = get_u32(data, mut r)?.to_u64()
+    let monitors: Vec<MonitorInfo> = Vec.with_capacity(mc)
+    for _ in 0..mc {
+        let index = get_u64(data, mut r)?
+        let name = get_str(data, mut r)?
+        let x = get_i32(data, mut r)?
+        let y = get_i32(data, mut r)?
+        let width = get_u32(data, mut r)?
+        let height = get_u32(data, mut r)?
+        let is_primary = get_bool(data, mut r)?
+        monitors.push(MonitorInfo { index, name, x, y, width, height, is_primary })
+    }
+    let projector_monitor_index = get_u64(data, mut r)?
+    let projector_enabled = get_bool(data, mut r)?
+    let projector_topmost = get_bool(data, mut r)?
+    let confine_cursor_to_primary = get_bool(data, mut r)?
+    let clean_feed_bypass = get_bool(data, mut r)?
+    let wc = get_u32(data, mut r)?.to_u64()
+    let local_windows: Vec<WindowInfo> = Vec.with_capacity(wc)
+    for _ in 0..wc {
+        let hwnd = get_i64(data, mut r)?
+        let title = get_str(data, mut r)?
+        let width = get_u32(data, mut r)?
+        let height = get_u32(data, mut r)?
+        local_windows.push(WindowInfo { hwnd, title, width, height })
+    }
+    let oc = get_u32(data, mut r)?.to_u64()
+    let overlays: Vec<OverlaySpec> = Vec.with_capacity(oc)
+    for _ in 0..oc { overlays.push(get_overlay(data, mut r)?) }
+    let telemetry = TelemetrySnapshot {
+        capture_fps: get_f32(data, mut r)?,
+        render_fps: get_f32(data, mut r)?,
+        capture_width: get_u32(data, mut r)?,
+        capture_height: get_u32(data, mut r)?,
+        pixel_format: get_str(data, mut r)?,
+        frame_latency_ms: get_f32(data, mut r)?,
+        signal_locked: get_bool(data, mut r)?,
+        connected_operators: get_u64(data, mut r)?,
+    }
+    let hot_record = get_hot_record(data, mut r)?
+    let storage_paths = get_storage_paths(data, mut r)?
+    let sc = get_u32(data, mut r)?.to_u64()
+    let screenshots: Vec<ScreenshotEntry> = Vec.with_capacity(sc)
+    for _ in 0..sc { screenshots.push(get_screenshot_entry(data, mut r)?) }
+    NodeStateSnapshot {
+        video_devices, active_video_device, audio_inputs, audio_outputs,
+        active_audio_input, active_audio_output, audio_passthrough, audio_gain,
+        audio_muted, audio_peak_level, talkback_input, talkback_enabled,
+        talkback_push_to_talk, talkback_live, talkback_gain, talkback_ducking,
+        talkback_peak_level, monitor_output, monitor_enabled, monitor_gain,
+        monitor_muted, talkback_output, record_audio_input, monitors,
+        projector_monitor_index, projector_enabled, projector_topmost,
+        confine_cursor_to_primary, clean_feed_bypass, local_windows, overlays,
+        telemetry, hot_record, storage_paths, screenshots,
+    }
+}
+
+pub fn encode_client_payload(msg: ClientMessage) -> Vec<u8> fails { ProtocolError } {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    match msg {
+        .Auth { token, client_name } => { b.push_byte(0u8); put_str(mut b, token); put_str(mut b, client_name) },
+        .SelectVideoDevice { device_id } => { b.push_byte(1u8); put_opt_str(mut b, device_id) },
+        .SetAudioConfig { input, output, passthrough, gain, muted, monitor_output, monitor_enabled, monitor_gain, monitor_muted } => {
+            b.push_byte(2u8)
+            put_opt_str(mut b, input)
+            put_opt_str(mut b, output)
+            put_bool(mut b, passthrough)
+            put_f32(mut b, gain)
+            put_bool(mut b, muted)
+            put_opt_str(mut b, monitor_output)
+            put_bool(mut b, monitor_enabled)
+            put_f32(mut b, monitor_gain)
+            put_bool(mut b, monitor_muted)
+        },
+        .SetTalkbackConfig { input, output, enabled, push_to_talk, gain, ducking } => {
+            b.push_byte(3u8)
+            put_opt_str(mut b, input)
+            put_opt_str(mut b, output)
+            put_bool(mut b, enabled)
+            put_bool(mut b, push_to_talk)
+            put_f32(mut b, gain)
+            put_f32(mut b, ducking)
+        },
+        .SetRecordAudioInput { input } => { b.push_byte(4u8); put_opt_str(mut b, input) },
+        .SetTalkbackPtt { held } => { b.push_byte(5u8); put_bool(mut b, held) },
+        .SetProjector { enabled, monitor_index, topmost, confine_cursor_to_primary } => {
+            b.push_byte(6u8)
+            put_bool(mut b, enabled)
+            put_u64(mut b, monitor_index)
+            put_bool(mut b, topmost)
+            put_bool(mut b, confine_cursor_to_primary)
+        },
+        .SetCleanFeedBypass { bypass } => { b.push_byte(7u8); put_bool(mut b, bypass) },
+        .ToggleHotRecord => b.push_byte(8u8),
+        .ToggleFullRecord => b.push_byte(9u8),
+        .SetAutoFullRecord { enabled } => { b.push_byte(10u8); put_bool(mut b, enabled) },
+        .SetWhisperConfig { model_id, custom_model_path, language, use_cuda, auto_transcribe } => {
+            b.push_byte(11u8)
+            put_str(mut b, model_id)
+            put_opt_str(mut b, custom_model_path)
+            put_str(mut b, language)
+            put_bool(mut b, use_cuda)
+            put_bool(mut b, auto_transcribe)
+        },
+        .DownloadWhisperModel { model_id } => { b.push_byte(12u8); put_str(mut b, model_id) },
+        .DownloadWhisperRuntime { cuda } => { b.push_byte(13u8); put_bool(mut b, cuda) },
+        .ClearTranscriptHistory => b.push_byte(14u8),
+        .SetStoragePaths { paths } => { b.push_byte(15u8); put_storage_paths(mut b, paths) },
+        .TakeScreenshot => b.push_byte(16u8),
+        .RequestScreenshotData { id, copy_to_clipboard } => { b.push_byte(17u8); put_uuid(mut b, id); put_bool(mut b, copy_to_clipboard) },
+        .ClearScreenshotHistory => b.push_byte(18u8),
+        .UpsertOverlay { spec } => { b.push_byte(19u8); put_overlay(mut b, spec) },
+        .RemoveOverlay { id } => { b.push_byte(20u8); put_uuid(mut b, id) },
+        .UploadImage { overlay_id, png_or_jpeg } => { b.push_byte(21u8); put_uuid(mut b, overlay_id); put_bytes(mut b, png_or_jpeg) },
+        .PushLiveFrame { overlay_id, width, height, jpeg_bytes } => {
+            b.push_byte(22u8)
+            put_uuid(mut b, overlay_id)
+            put_u32(mut b, width)
+            put_u32(mut b, height)
+            put_bytes(mut b, jpeg_bytes)
+        },
+        .StartLocalWindowCapture { overlay_id, hwnd } => { b.push_byte(23u8); put_uuid(mut b, overlay_id); put_i64(mut b, hwnd) },
+        .RefreshDevices => b.push_byte(24u8),
+        .Ping { timestamp_ms } => { b.push_byte(25u8); put_u64(mut b, timestamp_ms) },
+    }
+    if b.len() > MAX_FRAME_SIZE { fail ProtocolError.FrameTooLarge { len: b.len() } }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_client_payload(data: [u8]) -> ClientMessage fails { ProtocolError } {
+    let r = Reader {}
+    let tag = get_u8(data, mut r)?
+    let msg: ClientMessage = match tag {
+        0u8 => {
+            let token = get_str(data, mut r)?
+            let client_name = get_str(data, mut r)?
+            .Auth { token, client_name }
+        },
+        1u8 => .SelectVideoDevice { device_id: get_opt_str(data, mut r)? },
+        2u8 => {
+            let input = get_opt_str(data, mut r)?
+            let output = get_opt_str(data, mut r)?
+            let passthrough = get_bool(data, mut r)?
+            let gain = get_f32(data, mut r)?
+            let muted = get_bool(data, mut r)?
+            let monitor_output = get_opt_str(data, mut r)?
+            let monitor_enabled = get_bool(data, mut r)?
+            let monitor_gain = get_f32(data, mut r)?
+            let monitor_muted = get_bool(data, mut r)?
+            .SetAudioConfig { input, output, passthrough, gain, muted, monitor_output, monitor_enabled, monitor_gain, monitor_muted }
+        },
+        3u8 => {
+            let input = get_opt_str(data, mut r)?
+            let output = get_opt_str(data, mut r)?
+            let enabled = get_bool(data, mut r)?
+            let push_to_talk = get_bool(data, mut r)?
+            let gain = get_f32(data, mut r)?
+            let ducking = get_f32(data, mut r)?
+            .SetTalkbackConfig { input, output, enabled, push_to_talk, gain, ducking }
+        },
+        4u8 => .SetRecordAudioInput { input: get_opt_str(data, mut r)? },
+        5u8 => .SetTalkbackPtt { held: get_bool(data, mut r)? },
+        6u8 => {
+            let enabled = get_bool(data, mut r)?
+            let monitor_index = get_u64(data, mut r)?
+            let topmost = get_bool(data, mut r)?
+            let confine_cursor_to_primary = get_bool(data, mut r)?
+            .SetProjector { enabled, monitor_index, topmost, confine_cursor_to_primary }
+        },
+        7u8 => .SetCleanFeedBypass { bypass: get_bool(data, mut r)? },
+        8u8 => .ToggleHotRecord,
+        9u8 => .ToggleFullRecord,
+        10u8 => .SetAutoFullRecord { enabled: get_bool(data, mut r)? },
+        11u8 => {
+            let model_id = get_str(data, mut r)?
+            let custom_model_path = get_opt_str(data, mut r)?
+            let language = get_str(data, mut r)?
+            let use_cuda = get_bool(data, mut r)?
+            let auto_transcribe = get_bool(data, mut r)?
+            .SetWhisperConfig { model_id, custom_model_path, language, use_cuda, auto_transcribe }
+        },
+        12u8 => .DownloadWhisperModel { model_id: get_str(data, mut r)? },
+        13u8 => .DownloadWhisperRuntime { cuda: get_bool(data, mut r)? },
+        14u8 => .ClearTranscriptHistory,
+        15u8 => .SetStoragePaths { paths: get_storage_paths(data, mut r)? },
+        16u8 => .TakeScreenshot,
+        17u8 => {
+            let id = get_uuid(data, mut r)?
+            let copy_to_clipboard = get_bool(data, mut r)?
+            .RequestScreenshotData { id, copy_to_clipboard }
+        },
+        18u8 => .ClearScreenshotHistory,
+        19u8 => .UpsertOverlay { spec: get_overlay(data, mut r)? },
+        20u8 => .RemoveOverlay { id: get_uuid(data, mut r)? },
+        21u8 => {
+            let overlay_id = get_uuid(data, mut r)?
+            let png_or_jpeg = get_bytes(data, mut r)?
+            .UploadImage { overlay_id, png_or_jpeg }
+        },
+        22u8 => {
+            let overlay_id = get_uuid(data, mut r)?
+            let width = get_u32(data, mut r)?
+            let height = get_u32(data, mut r)?
+            let jpeg_bytes = get_bytes(data, mut r)?
+            .PushLiveFrame { overlay_id, width, height, jpeg_bytes }
+        },
+        23u8 => {
+            let overlay_id = get_uuid(data, mut r)?
+            let hwnd = get_i64(data, mut r)?
+            .StartLocalWindowCapture { overlay_id, hwnd }
+        },
+        24u8 => .RefreshDevices,
+        25u8 => .Ping { timestamp_ms: get_u64(data, mut r)? },
+        other => fail ProtocolError.InvalidTag { tag: other },
+    }
+    if r.pos != data.len() { fail ProtocolError.TrailingBytes { remaining: data.len() - r.pos } }
+    msg
+}
+
+pub fn encode_server_payload(msg: ServerMessage) -> Vec<u8> fails { ProtocolError } {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    match msg {
+        .AuthResult { ok, error } => { b.push_byte(0u8); put_bool(mut b, ok); put_opt_str(mut b, error) },
+        .StateSnapshot { state } => { b.push_byte(1u8); put_snapshot(mut b, state) },
+        .PreviewFrame { width, height, timestamp_ms, jpeg_bytes } => {
+            b.push_byte(2u8)
+            put_u32(mut b, width)
+            put_u32(mut b, height)
+            put_u64(mut b, timestamp_ms)
+            put_bytes(mut b, jpeg_bytes)
+        },
+        .ScreenshotData { entry, png_bytes, copy_to_clipboard } => {
+            b.push_byte(3u8)
+            put_screenshot_entry(mut b, entry)
+            put_bytes(mut b, png_bytes)
+            put_bool(mut b, copy_to_clipboard)
+        },
+        .Pong { timestamp_ms } => { b.push_byte(4u8); put_u64(mut b, timestamp_ms) },
+    }
+    if b.len() > MAX_FRAME_SIZE { fail ProtocolError.FrameTooLarge { len: b.len() } }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_server_payload(data: [u8]) -> ServerMessage fails { ProtocolError } {
+    let r = Reader {}
+    let tag = get_u8(data, mut r)?
+    let msg: ServerMessage = match tag {
+        0u8 => {
+            let ok = get_bool(data, mut r)?
+            let error = get_opt_str(data, mut r)?
+            .AuthResult { ok, error }
+        },
+        1u8 => .StateSnapshot { state: get_snapshot(data, mut r)? },
+        2u8 => {
+            let width = get_u32(data, mut r)?
+            let height = get_u32(data, mut r)?
+            let timestamp_ms = get_u64(data, mut r)?
+            let jpeg_bytes = get_bytes(data, mut r)?
+            .PreviewFrame { width, height, timestamp_ms, jpeg_bytes }
+        },
+        3u8 => {
+            let entry = get_screenshot_entry(data, mut r)?
+            let png_bytes = get_bytes(data, mut r)?
+            let copy_to_clipboard = get_bool(data, mut r)?
+            .ScreenshotData { entry, png_bytes, copy_to_clipboard }
+        },
+        4u8 => .Pong { timestamp_ms: get_u64(data, mut r)? },
+        other => fail ProtocolError.InvalidTag { tag: other },
+    }
+    if r.pos != data.len() { fail ProtocolError.TrailingBytes { remaining: data.len() - r.pos } }
+    msg
+}
+
+pub fn wrap_frame(payload: [u8]) -> Vec<u8> fails { ProtocolError } {
+    if payload.len() > MAX_FRAME_SIZE { fail ProtocolError.FrameTooLarge { len: payload.len() } }
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 4u64)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}

@@ -1,0 +1,67 @@
+namespace studio_win
+
+test "init and devices via stub" {
+    provide { StudioWinFfi } {
+        assert init()
+        let vids = list_video_devices()
+        assert vids.len() >= 1u64
+        assert select_video_device("__test_pattern__")
+        assert active_video_device() == "__test_pattern__"
+        let tel = video_telemetry()
+        assert tel.signal_locked
+        assert tel.width > 0u32 && tel.height > 0u32
+        assert video_pixel_format() == "NV12"
+        let snap = video_snapshot_rgba()
+        assert snap is .Some(_)
+    }
+}
+
+test "audio monitors and compositor" {
+    provide { StudioWinFfi } {
+        let ain = list_audio_inputs()
+        let aout = list_audio_outputs()
+        assert ain.len() >= 1u64 && aout.len() >= 1u64
+        configure_audio(.None, .None, true, 1.0, false, .None, true, 0.8, false)
+        configure_talkback(.None, .None, true, false, 1.0, 0.5)
+        let peaks = audio_peaks()
+        assert peaks.talkback_live
+        let mons = list_monitors()
+        assert mons.len() >= 1u64
+        assert comp_init()
+        let buf: Vec<u8> = Vec.filled(64u64 * 36u64 * 4u64, 0u8)
+        assert comp_render(false, 1.0, 0.5, 0.5, 64u32, 36u32, mut buf[0..buf.len()])
+        assert buf[3] == 255u8
+    }
+}
+
+test "recorders clipboard and hotkeys" {
+    provide { StudioWinFfi } {
+        assert clipboard_set_text("hello blood")
+        assert clipboard_get_text() == "hello blood"
+
+        let hp = hot_rec_start("recordings")
+        assert hp is .Some(_)
+        let (h_on, _) = hot_rec_active()
+        assert h_on
+        hot_rec_stop()
+        let (h_off, _) = hot_rec_active()
+        assert !h_off
+
+        let fp = full_rec_start("recordings")
+        assert fp is .Some(_)
+        let (f_on, _) = full_rec_active()
+        assert f_on
+        full_rec_stop()
+        let (f_off, _) = full_rec_active()
+        assert !f_off
+
+        assert vk_from_key_name("F8") == 0x77u32
+        assert vk_from_key_name("f9") == 0x78u32
+        assert vk_from_key_name("F10") == 0x79u32
+        let mods = mods_from_binding(studio_protocol.HotkeyBinding { ctrl: true, alt: true, shift: false, key: "F9" })
+        assert mods == 0x0003u32
+        assert pick_folder("test") is .None
+        assert pick_file("test", "bin") is .None
+        cursor_shield_update(true, .Some((1920i32, 0i32, 3840i32, 1080i32)), [(0i32, 0i32, 1920i32, 1080i32)])
+    }
+}

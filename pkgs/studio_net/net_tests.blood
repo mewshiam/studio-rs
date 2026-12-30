@@ -1,0 +1,79 @@
+namespace studio_net
+
+test "loopback auth, snapshot sync, command delivery, and screenshot event" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let init_state = studio_protocol.NodeStateSnapshot {
+            active_video_device: studio_protocol.TEST_PATTERN_DEVICE_ID,
+            audio_passthrough: true,
+        }
+        let server = ServerHandle.start("127.0.0.1", 0u16, "secret-tok", move init_state)?
+        defer ServerHandle.stop(move server)
+        let addr = "127.0.0.1:${server.port}"
+
+        let client = OperatorClient.connect(addr, "secret-tok", "Desk")?
+        defer OperatorClient.disconnect(move client)
+
+        let got_state: Option<studio_protocol.NodeStateSnapshot> = .None
+        for _ in 0..80u64 {
+            if client.status() is .Connected {
+                got_state = client.take_latest_state()
+                if got_state.is_some() { break }
+            }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+        assert got_state is .Some(st) && st.active_video_device == studio_protocol.TEST_PATTERN_DEVICE_ID
+        assert server.connected_operators() == 1u64
+
+        client.send(.ToggleFullRecord)
+        let saw_cmd = false
+        for _ in 0..40u64 {
+            let msgs = server.drain_incoming()
+            for m in msgs {
+                if m is .ToggleFullRecord { saw_cmd = true }
+            }
+            if saw_cmd { break }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+        assert saw_cmd
+
+        server.broadcast_event(.ScreenshotData {
+            entry: studio_protocol.ScreenshotEntry {
+                id: std.Uuid { hi: 1u64, lo: 2u64 },
+                timestamp_label: "now",
+                filename: "shot_1.png",
+                file_path: "screenshots/shot_1.png",
+                width: 1280u32,
+                height: 720u32,
+            },
+            png_bytes: [137u8, 80u8, 78u8, 71u8],
+            copy_to_clipboard: true,
+        })
+        let got_event = false
+        for _ in 0..40u64 {
+            if client.try_recv_event() is .Some(.ScreenshotData { copy_to_clipboard: true, .. }) {
+                got_event = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+        assert got_event
+    }
+}
+
+test "bad token is rejected by server" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Threads.Live } {
+        let server = ServerHandle.start("127.0.0.1", 0u16, "real-tok", studio_protocol.NodeStateSnapshot {})?
+        defer ServerHandle.stop(move server)
+        let client = OperatorClient.connect("127.0.0.1:${server.port}", "wrong-tok", "Bad")?
+        defer OperatorClient.disconnect(move client)
+        let rejected = false
+        for _ in 0..60u64 {
+            if client.status() is .AuthFailed { .. } {
+                rejected = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+        assert rejected
+    }
+}

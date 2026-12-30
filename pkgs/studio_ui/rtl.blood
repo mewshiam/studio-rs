@@ -1,0 +1,366 @@
+// Pure-Blood Persian/Arabic contextual shaping, Lam-Alef ligatures, ZWNJ handling,
+// simplified UAX #9 BiDi run reordering, and bracket mirroring.
+namespace studio_ui
+
+priv fn is_rtl_scalar(cp: u32) -> bool {
+    (cp >= 0x0600u32 && cp <= 0x06FFu32)
+        || (cp >= 0x0750u32 && cp <= 0x077Fu32)
+        || (cp >= 0x08A0u32 && cp <= 0x08FFu32)
+        || (cp >= 0xFB50u32 && cp <= 0xFDFFu32)
+        || (cp >= 0xFE70u32 && cp <= 0xFEFFu32)
+}
+
+priv fn is_transparent(cp: u32) -> bool {
+    (cp >= 0x064Bu32 && cp <= 0x065Fu32) || cp == 0x0670u32
+}
+
+priv fn is_ascii_digit(cp: u32) -> bool {
+    cp >= 0x30u32 && cp <= 0x39u32
+}
+
+priv fn is_ltr_letter(cp: u32) -> bool {
+    (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
+}
+
+// Decode UTF-8 string into Unicode scalar values.
+priv fn decode_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b0 = s.byte(i).to_u32()
+        if b0 < 0x80u32 {
+            out.push(b0)
+            i += 1u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            let b1 = s.byte(i + 1u64).to_u32()
+            out.push(((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32))
+            i += 2u64
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            let b1 = s.byte(i + 1u64).to_u32()
+            let b2 = s.byte(i + 2u64).to_u32()
+            out.push(((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32))
+            i += 3u64
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            let b1 = s.byte(i + 1u64).to_u32()
+            let b2 = s.byte(i + 2u64).to_u32()
+            let b3 = s.byte(i + 3u64).to_u32()
+            out.push(((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32))
+            i += 4u64
+        } else {
+            out.push(0xFFFDu32)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn push_scalars(mut out: str, xs: [u32]) {
+    for cp in xs {
+        out.push_scalar(cp)
+    }
+}
+
+pub fn contains_rtl(text: str) -> bool {
+    let cps = decode_scalars(text)
+    for cp in cps {
+        if is_rtl_scalar(cp) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Forms {
+    isolated: u32
+    final_: u32
+    initial: u32   // 0 if right-joining only
+    medial: u32    // 0 if right-joining only
+}
+
+priv fn glyph_forms(cp: u32) -> Option<Forms> {
+    let f = match cp {
+        // Dual-joining Arabic & Persian letters
+        0x0628u32 => Forms { isolated: 0xFE8Fu32, final_: 0xFE90u32, initial: 0xFE91u32, medial: 0xFE92u32 }, // ب
+        0x067Eu32 => Forms { isolated: 0xFB56u32, final_: 0xFB57u32, initial: 0xFB58u32, medial: 0xFB59u32 }, // پ
+        0x062Au32 => Forms { isolated: 0xFE95u32, final_: 0xFE96u32, initial: 0xFE97u32, medial: 0xFE98u32 }, // ت
+        0x062Bu32 => Forms { isolated: 0xFE99u32, final_: 0xFE9Au32, initial: 0xFE9Bu32, medial: 0xFE9Cu32 }, // ث
+        0x062Cu32 => Forms { isolated: 0xFE9Du32, final_: 0xFE9Eu32, initial: 0xFE9Fu32, medial: 0xFEA0u32 }, // ج
+        0x0686u32 => Forms { isolated: 0xFB7Au32, final_: 0xFB7Bu32, initial: 0xFB7Cu32, medial: 0xFB7Du32 }, // چ
+        0x062Du32 => Forms { isolated: 0xFEA1u32, final_: 0xFEA2u32, initial: 0xFEA3u32, medial: 0xFEA4u32 }, // ح
+        0x062Eu32 => Forms { isolated: 0xFEA5u32, final_: 0xFEA6u32, initial: 0xFEA7u32, medial: 0xFEA8u32 }, // خ
+        0x0633u32 => Forms { isolated: 0xFEB1u32, final_: 0xFEB2u32, initial: 0xFEB3u32, medial: 0xFEB4u32 }, // س
+        0x0634u32 => Forms { isolated: 0xFEB5u32, final_: 0xFEB6u32, initial: 0xFEB7u32, medial: 0xFEB8u32 }, // ش
+        0x0635u32 => Forms { isolated: 0xFEB9u32, final_: 0xFEBAu32, initial: 0xFEBBu32, medial: 0xFEBCu32 }, // ص
+        0x0636u32 => Forms { isolated: 0xFEBDu32, final_: 0xFEBEu32, initial: 0xFEBFu32, medial: 0xFEC0u32 }, // ض
+        0x0637u32 => Forms { isolated: 0xFEC1u32, final_: 0xFEC2u32, initial: 0xFEC3u32, medial: 0xFEC4u32 }, // ط
+        0x0638u32 => Forms { isolated: 0xFEC5u32, final_: 0xFEC6u32, initial: 0xFEC7u32, medial: 0xFEC8u32 }, // ظ
+        0x0639u32 => Forms { isolated: 0xFEC9u32, final_: 0xFECAu32, initial: 0xFECBu32, medial: 0xFECCu32 }, // ع
+        0x063Au32 => Forms { isolated: 0xFECDu32, final_: 0xFECEu32, initial: 0xFECFu32, medial: 0xFED0u32 }, // غ
+        0x0641u32 => Forms { isolated: 0xFED1u32, final_: 0xFED2u32, initial: 0xFED3u32, medial: 0xFED4u32 }, // ف
+        0x0642u32 => Forms { isolated: 0xFED5u32, final_: 0xFED6u32, initial: 0xFED7u32, medial: 0xFED8u32 }, // ق
+        0x0643u32 => Forms { isolated: 0xFED9u32, final_: 0xFEDAu32, initial: 0xFEDBu32, medial: 0xFEDCu32 }, // ك
+        0x06A9u32 => Forms { isolated: 0xFB8Eu32, final_: 0xFB8Fu32, initial: 0xFB90u32, medial: 0xFB91u32 }, // ک
+        0x06AFu32 => Forms { isolated: 0xFB92u32, final_: 0xFB93u32, initial: 0xFB94u32, medial: 0xFB95u32 }, // گ
+        0x0644u32 => Forms { isolated: 0xFEDDu32, final_: 0xFEDEu32, initial: 0xFEDFu32, medial: 0xFEE0u32 }, // ل
+        0x0645u32 => Forms { isolated: 0xFEE1u32, final_: 0xFEE2u32, initial: 0xFEE3u32, medial: 0xFEE4u32 }, // م
+        0x0646u32 => Forms { isolated: 0xFEE5u32, final_: 0xFEE6u32, initial: 0xFEE7u32, medial: 0xFEE8u32 }, // ن
+        0x0647u32 => Forms { isolated: 0xFEE9u32, final_: 0xFEEAu32, initial: 0xFEEBu32, medial: 0xFEECu32 }, // ه
+        0x064Au32 => Forms { isolated: 0xFEF1u32, final_: 0xFEF2u32, initial: 0xFEF3u32, medial: 0xFEF4u32 }, // ي
+        0x06CCu32 => Forms { isolated: 0xFBFCu32, final_: 0xFBFDu32, initial: 0xFBFEu32, medial: 0xFBFFu32 }, // ی
+        0x0626u32 => Forms { isolated: 0xFE89u32, final_: 0xFE8Au32, initial: 0xFE8Bu32, medial: 0xFE8Cu32 }, // ئ
+        // Right-joining only
+        0x0627u32 => Forms { isolated: 0xFE8Du32, final_: 0xFE8Eu32, initial: 0u32, medial: 0u32 }, // ا
+        0x0622u32 => Forms { isolated: 0xFE81u32, final_: 0xFE82u32, initial: 0u32, medial: 0u32 }, // آ
+        0x0623u32 => Forms { isolated: 0xFE83u32, final_: 0xFE84u32, initial: 0u32, medial: 0u32 }, // أ
+        0x0625u32 => Forms { isolated: 0xFE87u32, final_: 0xFE88u32, initial: 0u32, medial: 0u32 }, // إ
+        0x0629u32 => Forms { isolated: 0xFE93u32, final_: 0xFE94u32, initial: 0u32, medial: 0u32 }, // ة
+        0x062Fu32 => Forms { isolated: 0xFEA9u32, final_: 0xFEAAu32, initial: 0u32, medial: 0u32 }, // د
+        0x0630u32 => Forms { isolated: 0xFEABu32, final_: 0xFEACu32, initial: 0u32, medial: 0u32 }, // ذ
+        0x0631u32 => Forms { isolated: 0xFEADu32, final_: 0xFEAEu32, initial: 0u32, medial: 0u32 }, // ر
+        0x0632u32 => Forms { isolated: 0xFEAFu32, final_: 0xFEB0u32, initial: 0u32, medial: 0u32 }, // ز
+        0x0698u32 => Forms { isolated: 0xFB8Au32, final_: 0xFB8Bu32, initial: 0u32, medial: 0u32 }, // ژ
+        0x0648u32 => Forms { isolated: 0xFEEDu32, final_: 0xFEEEu32, initial: 0u32, medial: 0u32 }, // و
+        0x0624u32 => Forms { isolated: 0xFE85u32, final_: 0xFE86u32, initial: 0u32, medial: 0u32 }, // ؤ
+        0x0649u32 => Forms { isolated: 0xFEEFu32, final_: 0xFEF0u32, initial: 0u32, medial: 0u32 }, // ى
+        _ => return .None,
+    }
+    .Some(f)
+}
+
+priv fn lam_alef_ligature(alef: u32) -> Option<(u32, u32)> {
+    match alef {
+        0x0622u32 => .Some((0xFEF5u32, 0xFEF6u32)), // لآ
+        0x0623u32 => .Some((0xFEF7u32, 0xFEF8u32)), // لأ
+        0x0625u32 => .Some((0xFEF9u32, 0xFEFAu32)), // لإ
+        0x0627u32 => .Some((0xFEFBu32, 0xFEFCu32)), // لا
+        _ => .None,
+    }
+}
+
+priv fn joins_to_next(cp: u32) -> bool {
+    if cp == 0x0640u32 || cp == 0x200Du32 { return true }
+    match glyph_forms(cp) {
+        .Some(f) => f.initial != 0u32,
+        .None => false,
+    }
+}
+
+priv fn joins_to_prev(cp: u32) -> bool {
+    if cp == 0x0640u32 || cp == 0x200Du32 { return true }
+    glyph_forms(cp) is .Some(_)
+}
+
+priv fn prev_joining_char(cps: [u32], idx: u64) -> Option<u32> {
+    let i = idx
+    while i > 0u64 {
+        i -= 1u64
+        let c = cps[i]
+        if is_transparent(c) { continue }
+        return .Some(c)
+    }
+    .None
+}
+
+priv fn next_joining_char(cps: [u32], idx: u64) -> Option<u32> {
+    let i = idx + 1u64
+    while i < cps.len() {
+        let c = cps[i]
+        if is_transparent(c) {
+            i += 1u64
+            continue
+        }
+        return .Some(c)
+    }
+    .None
+}
+
+priv fn mirror_bracket(cp: u32) -> u32 {
+    match cp {
+        0x28u32 => 0x29u32, // ( -> )
+        0x29u32 => 0x28u32, // ) -> (
+        0x5Bu32 => 0x5Du32, // [ -> ]
+        0x5Du32 => 0x5Bu32, // ] -> [
+        0x7Bu32 => 0x7Du32, // { -> }
+        0x7Du32 => 0x7Bu32, // } -> {
+        0x3Cu32 => 0x3Eu32, // < -> >
+        0x3Eu32 => 0x3Cu32, // > -> <
+        0xABu32 => 0xBBu32, // « -> »
+        0xBBu32 => 0xABu32, // » -> «
+        _ => cp,
+    }
+}
+
+priv fn shape_line_scalars(cps: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = 0u64
+    while i < cps.len() {
+        let c = cps[i]
+        // Strip ZWNJ / ZWJ after they participate in neighbor joining checks.
+        if c == 0x200Cu32 || c == 0x200Du32 {
+            i += 1u64
+            continue
+        }
+        // Lam-Alef ligature
+        if c == 0x0644u32 && i + 1u64 < cps.len() {
+            if lam_alef_ligature(cps[i + 1u64]) is .Some((isol, fin)) {
+                let conn_prev = match prev_joining_char(cps, i) {
+                    .Some(p) => joins_to_next(p),
+                    .None => false,
+                }
+                out.push(if conn_prev { fin } else { isol })
+                i += 2u64
+                continue
+            }
+        }
+        match glyph_forms(c) {
+            .Some(f) => {
+                let conn_prev = match prev_joining_char(cps, i) {
+                    .Some(p) => joins_to_next(p),
+                    .None => false,
+                }
+                let conn_next = match next_joining_char(cps, i) {
+                    .Some(nx) => joins_to_prev(nx),
+                    .None => false,
+                }
+                let shaped = if conn_prev && conn_next {
+                    if f.medial != 0u32 { f.medial } else { f.final_ }
+                } else if conn_prev {
+                    f.final_
+                } else if conn_next {
+                    if f.initial != 0u32 { f.initial } else { f.isolated }
+                } else {
+                    f.isolated
+                }
+                out.push(shaped)
+            },
+            .None => out.push(c),
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_base_ltr_run_char(cp: u32) -> bool {
+    is_ltr_letter(cp) || is_ascii_digit(cp)
+}
+
+priv fn reverse_rtl_slice(cps: [u32], start: u64, end_excl: u64, mut out: Vec<u32>) {
+    // Group base char with trailing transparent diacritics before reversing visual order.
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let i = start
+    while i < end_excl {
+        let cs = i
+        i += 1u64
+        while i < end_excl && is_transparent(cps[i]) {
+            i += 1u64
+        }
+        starts.push(cs)
+        ends.push(i)
+    }
+    let k = starts.len()
+    while k > 0u64 {
+        k -= 1u64
+        let j = starts[k]
+        let e = ends[k]
+        if j < e {
+            out.push(mirror_bracket(cps[j]))
+            let m = j + 1u64
+            while m < e {
+                out.push(cps[m])
+                m += 1u64
+            }
+        }
+    }
+}
+
+priv fn reorder_bidi_line(shaped: [u32]) -> Vec<u32> {
+    let has_rtl = false
+    for cp in shaped {
+        if is_rtl_scalar(cp) { has_rtl = true }
+    }
+    if !has_rtl {
+        let copy: Vec<u32> = []
+        for cp in shaped { copy.push(cp) }
+        return copy
+    }
+
+    // Simplified UAX #9 RTL-paragraph reordering:
+    // Segment into LTR runs (Latin/digits/internal single spaces between LTR tokens) and RTL/neutral runs,
+    // reverse the sequence of runs for RTL base direction, and reverse characters inside RTL runs.
+    let r_starts: Vec<u64> = []
+    let r_ends: Vec<u64> = []
+    let r_is_ltr: Vec<bool> = []
+    let n = shaped.len()
+    let i = 0u64
+    while i < n {
+        if is_base_ltr_run_char(shaped[i]) {
+            let st = i
+            while i < n && (is_base_ltr_run_char(shaped[i]) || shaped[i] == 0x2Eu32 || shaped[i] == 0x5Fu32 || shaped[i] == 0x2Du32 || shaped[i] == 0x3Au32 || shaped[i] == 0x2Fu32) {
+                i += 1u64
+            }
+            r_starts.push(st)
+            r_ends.push(i)
+            r_is_ltr.push(true)
+        } else {
+            let st = i
+            while i < n && !is_base_ltr_run_char(shaped[i]) {
+                i += 1u64
+            }
+            r_starts.push(st)
+            r_ends.push(i)
+            r_is_ltr.push(false)
+        }
+    }
+
+    let out: Vec<u32> = []
+    let k = r_starts.len()
+    while k > 0u64 {
+        k -= 1u64
+        let st = r_starts[k]
+        let en = r_ends[k]
+        if r_is_ltr[k] {
+            let j = st
+            while j < en {
+                out.push(shaped[j])
+                j += 1u64
+            }
+        } else {
+            reverse_rtl_slice(shaped, st, en, mut out)
+        }
+    }
+    out
+}
+
+/// Contextually shapes Arabic/Persian letters and reorders each line into visual LTR order.
+pub fn shape_rtl_visual(text: str) -> str {
+    if !contains_rtl(text) {
+        return text.clone()
+    }
+    let out = ""
+    let cps = decode_scalars(text)
+    let start = 0u64
+    let i = 0u64
+    let first_line = true
+    while i <= cps.len() {
+        let is_break = (i == cps.len()) || (cps[i] == 0x0Au32)
+        if is_break {
+            if !first_line { out.push("\n") }
+            first_line = false
+            if i > start {
+                let line: Vec<u32> = []
+                let j = start
+                while j < i {
+                    line.push(cps[j])
+                    j += 1u64
+                }
+                let shaped = shape_line_scalars(line.view_of())
+                let vis = reorder_bidi_line(shaped.view_of())
+                push_scalars(mut out, vis.view_of())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}

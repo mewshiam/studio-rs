@@ -1,0 +1,160 @@
+namespace studio_core
+
+test "nv12 roundtrips primary colors within tolerance" {
+    let colors: [[u8; 4]; 4] = [
+        [255u8, 255u8, 255u8, 255u8],
+        [0u8, 0u8, 0u8, 255u8],
+        [255u8, 0u8, 0u8, 255u8],
+        [0u8, 0u8, 255u8, 255u8],
+    ]
+    for c in colors {
+        let src: Vec<u8> = []
+        for _ in 0..16u64 {
+            src.push(c[0])
+            src.push(c[1])
+            src.push(c[2])
+            src.push(c[3])
+        }
+        let (w, h, nv12) = pixels_to_nv12(src, 4u32, 4u32, false)
+        let out = nv12_to_rgba8(nv12, w, h)
+        assert out.len() == 64u64
+        for ch in 0..3u64 {
+            let diff = out[ch].to_i32() - c[ch].to_i32()
+            let ad = if diff < 0 { -diff } else { diff }
+            assert ad <= 8
+        }
+        assert out[3] == 255u8
+    }
+}
+
+test "soft_clip linear below knee and bounded above" {
+    let z = soft_clip(0.0)
+    assert z > -0.001 && z < 0.001
+    let half = soft_clip(0.5)
+    assert half > 0.499 && half < 0.501
+    let pos = soft_clip(2.0)
+    let neg = soft_clip(-2.0)
+    assert pos > 0.9 && pos <= 1.0
+    assert neg < -0.9 && neg >= -1.0
+}
+
+test "studio monitor never mixes talkback" {
+    let cap: Vec<f32> = [0.2, 0.2, 0.2, 0.2]
+    let tb: Vec<f32> = [0.8, 0.8]
+    let mon = mix_monitor_block(cap, true, false, 1.0)
+    assert mon[0] > 0.19 && mon[0] < 0.21
+    let mon_muted = mix_monitor_block(cap, true, true, 1.0)
+    assert mon_muted[0] == 0.0
+    let ramp = MixerRamp { main_gate_env: 1.0, tb_gate_env: 1.0, duck_env: 1.0, sample_rate: 48000u32 }
+    let u1 = mix_user1_block(mut ramp, cap, tb, true, 1.0, true, 1.0, 0.5)
+    assert u1[0] > 0.85
+}
+
+test "full record mixes talkback with 0.7 ducking" {
+    let cap: Vec<f32> = [0.5, 0.5]
+    let tb: Vec<f32> = [0.2, 0.2]
+    let mixed = mix_full_record_block(cap, tb, true)
+    assert mixed[0] > 0.54 && mixed[0] < 0.56
+    let dry = mix_full_record_block(cap, tb, false)
+    assert dry[0] > 0.49 && dry[0] < 0.51
+}
+
+test "outputs_resolve_same resolves default device" {
+    let outs: Vec<studio_protocol.AudioDeviceInfo> = [
+        studio_protocol.AudioDeviceInfo { name: "Speakers", is_default: true },
+        studio_protocol.AudioDeviceInfo { name: "Headset", is_default: false },
+    ]
+    assert outputs_resolve_same(.None, .Some("Speakers"), outs)
+    assert !outputs_resolve_same(.None, .Some("Headset"), outs)
+    assert outputs_resolve_same(.Some("Headset"), .Some("Headset"), outs)
+}
+
+test "wav header is valid 16khz mono pcm16" {
+    let wav = encode_mono_wav_16bit([0.0, 0.5, -0.5, 1.0], 16000u32)
+    assert wav.len() == 52u64
+    assert wav[0] == 'R' && wav[1] == 'I' && wav[2] == 'F' && wav[3] == 'F'
+    assert wav[8] == 'W' && wav[9] == 'A' && wav[10] == 'V' && wav[11] == 'E'
+    assert std.bytes.load_u32_le(wav, 24u64) == 16000u32
+    assert std.bytes.load_u32_le(wav, 40u64) == 8u32
+}
+
+test "cursor shield clamp handles all sides" {
+    let primary = ScreenRect { left: 0, top: 0, right: 1920, bottom: 1080 }
+    let d2_right = ScreenRect { left: 1920, top: 0, right: 3840, bottom: 1080 }
+    assert clamp_point_outside_monitor(1950, 400, d2_right, [primary]) is .Some((1919, 400))
+    assert clamp_point_outside_monitor(1919, 400, d2_right, [primary]) is .None
+
+    let d2_left = ScreenRect { left: -1920, top: 0, right: 0, bottom: 1080 }
+    assert clamp_point_outside_monitor(-50, 300, d2_left, [primary]) is .Some((0, 300))
+
+    let d2_top = ScreenRect { left: 0, top: -1080, right: 1920, bottom: 0 }
+    assert clamp_point_outside_monitor(500, -12, d2_top, [primary]) is .Some((500, 0))
+
+    let d2_bot = ScreenRect { left: 0, top: 1080, right: 1920, bottom: 2160 }
+    assert clamp_point_outside_monitor(500, 1100, d2_bot, [primary]) is .Some((500, 1079))
+
+    let m3 = ScreenRect { left: 3840, top: 0, right: 5760, bottom: 1080 }
+    assert clamp_point_outside_monitor(3800, 250, d2_right, [primary, m3]) is .Some((3840, 250))
+
+    assert clamp_point_outside_monitor(500, 500, primary, []) is .None
+}
+
+test "node config json roundtrip in MemFs" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let cfg = NodeConfig {
+            port: 9555u16,
+            token: "tok-xyz",
+            hide_cursor_on_display2: true,
+            auto_full_record: true,
+            storage_paths: StoragePathsJson {
+                recordings_dir: "D:\\Rec",
+                screenshots_dir: "D:\\Shots",
+                whisper_dir: "D:\\Whisper",
+            },
+        }
+        cfg.save("config.json")?
+        let loaded = NodeConfig.load_or_create("config.json")
+        assert loaded.port == 9555u16
+        assert loaded.token == "tok-xyz"
+        assert loaded.hide_cursor_on_display2
+        assert loaded.auto_full_record
+        assert loaded.storage_paths.screenshots_dir == "D:\\Shots"
+    }
+}
+
+test "screenshot save and scan in TempDir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("studio_shot")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rgba: Vec<u8> = Vec.filled(4u64 * 4u64 * 4u64, 255u8)
+        let (entry, png) = save_clean_screenshot(4u32, 4u32, rgba, tmp.path())?
+        assert png.len() > 8u64
+        assert png[0] == 137u8 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G'
+        assert entry.width == 4u32 && entry.height == 4u32
+        let recent = scan_recent_screenshots(tmp.path(), 10u64)
+        assert recent.len() == 1u64
+        assert recent[0].filename == entry.filename
+        assert recent[0].width == 4u32 && recent[0].height == 4u32
+    }
+}
+
+test "whisper multipart builder and json parser" {
+    let req = build_multipart_wav_request([1u8, 2u8, 3u8], "clip.wav", "fa", "BOUND")
+    let text = std.text.from_utf8_slice(req)?
+    assert text.contains("name=\"language\"\r\n\r\nfa")
+    assert text.contains("filename=\"clip.wav\"")
+    let parsed = parse_whisper_json_text("{\"text\": \"  سلام دنیا  \"}")?
+    assert parsed == "سلام دنیا"
+}
+
+test "updater semver and github release parser" {
+    assert is_newer_version("0.5.0", "v0.6.0-blood.1")
+    assert is_newer_version("0.6.0-blood.1", "v0.6.0-blood.2")
+    assert is_newer_version("0.6.0-blood.1", "v0.6.0")
+    assert !is_newer_version("0.6.0", "v0.6.0-blood.1")
+    assert !is_newer_version("0.6.0-blood.1", "whisper-models")
+
+    let json = "{\"tag_name\":\"v0.6.1\",\"body\":\"Bug fixes\",\"html_url\":\"https://example.com\",\"assets\":[{\"name\":\"studio-rs-blood-windows-x64.zip\",\"browser_download_url\":\"https://example.com/a.zip\",\"size\":12345}]}"
+    let info = parse_github_release_json("0.6.0-blood.1", json)?
+    assert info is .Some(r) && r.version == "0.6.1" && r.asset_size_bytes == 12345u64
+}
