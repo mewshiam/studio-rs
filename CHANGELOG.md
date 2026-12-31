@@ -2,6 +2,16 @@
 
 All notable changes to `studio-rs` are documented in this file.
 
+## [0.5.2] - 2026-12-31
+
+### Fixed
+- **Settings Window Runaway Sizing & Overflow:** Replaced `.anchor(CENTER_CENTER)` + `.resizable(true)` with a movable, viewport-clamped fixed-width modal (`360–560 px`), `Margin::same(12)` header framing, and vertical `ScrollArea` so Settings no longer expands horizontally across the screen or clips off 720p / 125% DPI viewports; allocated exact non-overflowing row widths for Storage Path fields + `Browse…`/`Open` buttons and `Config & Backups` selector + `Restore`; added `Escape` to close and guarded canvas keyboard shortcuts while Settings is open.
+- **Dropdown (`ComboBox`) Overflow, Wide Popups & Mid-Open Jumping:** Introduced shared width-bounded `studio_combo_box` and `combo_selectable_item` widgets across all 19 selectors (`studio-ui`, `studio-node`, `operator-desk`) so selected labels and popup lists truncate cleanly inside their bounds with full-name hover tooltips instead of pushing sibling buttons (`Refresh`, `Restore`) off-bounds or jumping off-alignment on Frame 1→2.
+- **Window Picker Stability & Tool Window Filtering:** Window pickers now refresh on hover-before-open and on the closed→open edge (plus manual `Refresh`) instead of reshuffling every 1.2–1.5s while open; added `push_id(hwnd)` disambiguation for duplicate titles and filtered `WS_EX_TOOLWINDOW` floating helper windows in `capture-win`.
+
+### Added
+- **Headless `egui` UI Regression Tests:** Added automated `studio-ui` layout and interaction tests verifying Settings window width stability/viewport containment and bounded `studio_combo_box` width, popup sizing, and click-to-select behavior.
+
 ## [0.5.1] - 2026-12-31
 
 ### Added

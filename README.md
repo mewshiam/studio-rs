@@ -201,7 +201,7 @@ Output binaries:
 | **[`docs/README.fa.md`](docs/README.fa.md)** | راهنمای کامل فارسی (نصب، روتینگ صدا، تاک‌بک، دو حالت ضبط و ویسپر آفلاین، محافظ موس) |
 | **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** | Crate map, GPU compositor pipeline, lock-free audio mixer, MF recorder, and LAN protocol |
 | **[`docs/WHISPER.md`](docs/WHISPER.md)** | Whisper model catalog, repo mirror & fallback downloads, CUDA→CPU fallback, offline setup |
-| **[`CHANGELOG.md`](CHANGELOG.md)** | Version history from `v0.1.0` to `v0.5.1` |
+| **[`CHANGELOG.md`](CHANGELOG.md)** | Version history from `v0.1.0` to `v0.5.2` |
 
 ---
 
