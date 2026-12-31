@@ -987,6 +987,7 @@ impl eframe::App for OperatorApp {
 
                     ui.add_space(10.0);
 
+                    let mut header_refresh = false;
                     let mut refresh_local_win = false;
                     let mut refresh_s2_win = false;
                     section_card(
@@ -994,10 +995,7 @@ impl eframe::App for OperatorApp {
                         "Live windows",
                         |ui| {
                             if secondary_button(ui, "Refresh").clicked() {
-                                refresh_local_win = true;
-                                if connected {
-                                    refresh_s2_win = true;
-                                }
+                                header_refresh = true;
                             }
                         },
                         |ui| {
@@ -1119,11 +1117,11 @@ impl eframe::App for OperatorApp {
                             self.s2_win_combo_was_open = s2_open;
                         },
                     );
-                    if refresh_local_win {
+                    if header_refresh || refresh_local_win {
                         self.local_windows = enumerate_windows();
                         self.last_s3_win_refresh = Instant::now();
                     }
-                    if refresh_s2_win {
+                    if connected && (header_refresh || refresh_s2_win) {
                         self.send(ClientMessage::RefreshWindows);
                         self.last_s2_win_refresh = Instant::now();
                     }
