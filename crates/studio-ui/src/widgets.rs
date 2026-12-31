@@ -189,6 +189,56 @@ pub fn secondary_button_full(ui: &mut Ui, label: &str, width: f32) -> Response {
     )
 }
 
+/// Strictly width-bounded ComboBox whose selected label and popup items truncate cleanly
+/// inside `width` instead of overflowing sibling buttons or expanding off-screen.
+pub fn studio_combo_box<R>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    selected_text: impl Into<egui::WidgetText>,
+    width: f32,
+    menu_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let width = width.max(100.0);
+    ui.allocate_ui_with_layout(
+        vec2(width, 26.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            egui::ComboBox::from_id_salt(id_salt)
+                .selected_text(selected_text)
+                .truncate()
+                .width(width)
+                .show_ui(ui, |ui| {
+                    let popup_inner_w = (width - 20.0).max(140.0);
+                    ui.set_min_width(popup_inner_w);
+                    ui.set_max_width(popup_inner_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().button_padding = vec2(8.0, 4.0);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    menu_contents(ui)
+                })
+        },
+    )
+    .inner
+}
+
+/// Selectable item for `studio_combo_box` with an optional hover tooltip for truncated labels.
+pub fn combo_selectable_item(
+    ui: &mut Ui,
+    selected: bool,
+    label: impl Into<egui::WidgetText>,
+    tooltip: Option<&str>,
+) -> Response {
+    let resp = ui.selectable_label(selected, label);
+    if let Some(tip) = tooltip {
+        if !tip.is_empty() {
+            return resp.on_hover_text(tip);
+        }
+    }
+    resp
+}
+
 /// Clean Feed Bypass toggle button with proper red hover/active states when engaged.
 pub fn bypass_button(ui: &mut Ui, active: bool, hotkey_label: &str) -> Response {
     let r = CornerRadius::same(RADIUS_CONTROL);
@@ -1493,26 +1543,36 @@ pub fn hot_record_whisper_card(
                     .size(11.0),
             );
             let rec_in_label = record_audio_input.unwrap_or("Same as System 1 input");
-            egui::ComboBox::from_id_salt("hr_record_audio_in")
-                .selected_text(rec_in_label)
-                .truncate()
-                .width((full_w - 2.0).max(120.0))
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(record_audio_input.is_none(), "Same as System 1 input")
-                        .clicked()
+            studio_combo_box(
+                ui,
+                "hr_record_audio_in",
+                rec_in_label,
+                (full_w - 2.0).max(120.0),
+                |ui| {
+                    if combo_selectable_item(
+                        ui,
+                        record_audio_input.is_none(),
+                        "Same as System 1 input",
+                        None,
+                    )
+                    .clicked()
                     {
                         action = HotRecordUiAction::SetRecordAudioInput(None);
                     }
                     for d in audio_inputs {
-                        if ui
-                            .selectable_label(record_audio_input == Some(&d.name), &d.name)
-                            .clicked()
+                        if combo_selectable_item(
+                            ui,
+                            record_audio_input == Some(&d.name),
+                            &d.name,
+                            Some(d.name.as_str()),
+                        )
+                        .clicked()
                         {
                             action = HotRecordUiAction::SetRecordAudioInput(Some(d.name.clone()));
                         }
                     }
-                });
+                },
+            );
 
             // Runtime download pills (CUDA + CPU)
             ui.horizontal(|ui| {
@@ -1596,11 +1656,12 @@ pub fn hot_record_whisper_card(
                 "Select model...".to_string()
             };
 
-            egui::ComboBox::from_id_salt("whisper_model_sel")
-                .selected_text(selected_label)
-                .truncate()
-                .width((full_w - 2.0).max(120.0))
-                .show_ui(ui, |ui| {
+            studio_combo_box(
+                ui,
+                "whisper_model_sel",
+                selected_label,
+                (full_w - 2.0).max(120.0),
+                |ui| {
                     for m in &state.models {
                         let txt = format!(
                             "{} ({} MB){}",
@@ -1609,13 +1670,14 @@ pub fn hot_record_whisper_card(
                             if m.installed { " ✓" } else { "" }
                         );
                         let active = next_custom.is_none() && next_model == m.id;
-                        if ui.selectable_label(active, txt).clicked() {
+                        if combo_selectable_item(ui, active, &txt, Some(txt.as_str())).clicked() {
                             next_model = m.id.clone();
                             next_custom = None;
                             cfg_changed = true;
                         }
                     }
-                });
+                },
+            );
 
             // Model download + optional local .bin browse
             let model_installed = next_custom.is_some()
@@ -2191,332 +2253,659 @@ pub fn settings_window(
     let mut action = SettingsUiAction::None;
     let mut is_open = *open;
 
+    if is_open
+        && !ctx.wants_keyboard_input()
+        && !ctx.memory(|m| m.any_popup_open())
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        is_open = false;
+    }
+
+    let screen = ctx.screen_rect();
+    let win_w = (screen.width() - 48.0).clamp(360.0, 560.0);
+    let max_body_h = (screen.height() - 120.0).clamp(220.0, 600.0);
+    let default_pos = pos2(
+        (screen.center().x - win_w * 0.5).max(screen.left() + 16.0),
+        (screen.top() + 56.0).min((screen.bottom() - 220.0).max(screen.top() + 16.0)),
+    );
+
     egui::Window::new("Settings")
         .open(&mut is_open)
         .collapsible(false)
-        .resizable(true)
-        .default_width(540.0)
-        .min_width(420.0)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .resizable(false)
+        .movable(true)
+        .constrain(true)
+        .default_pos(default_pos)
+        .default_width(win_w)
+        .min_width(win_w)
+        .max_width(win_w)
         .frame(
             Frame::new()
                 .fill(BG_CARD)
                 .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
                 .corner_radius(CornerRadius::same(RADIUS_CARD))
-                .inner_margin(Margin::same(16)),
+                .inner_margin(Margin::same(12)),
         )
         .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
+            let content_w = (win_w - 24.0).max(320.0);
+            ui.set_min_width(content_w);
+            ui.set_max_width(content_w);
 
-            // Section 1: Storage Paths
-            ui.label(
-                RichText::new("Storage Paths")
-                    .color(TEXT_PRIMARY)
-                    .size(13.5)
-                    .strong(),
-            );
-            if !can_edit_paths {
-                ui.label(
-                    RichText::new("Connect to Studio Node to view or change storage paths.")
-                        .color(TEXT_MUTED)
-                        .size(11.0),
-                );
-            }
+            egui::ScrollArea::vertical()
+                .id_salt("settings_modal_scroll")
+                .max_height(max_body_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let row_w = (content_w - 10.0).max(280.0);
+                    ui.set_max_width(row_w);
+                    ui.spacing_mut().item_spacing.y = 8.0;
 
-            ui.add_enabled_ui(can_edit_paths, |ui| {
-                let rows: [(&str, SettingsPathField, &mut String); 3] = [
-                    (
-                        "Recordings folder (Full & Hot MP4 / WAV / TXT)",
-                        SettingsPathField::Recordings,
-                        &mut paths_draft.recordings_dir,
-                    ),
-                    (
-                        "Screenshots folder (Clean PNG captures)",
-                        SettingsPathField::Screenshots,
-                        &mut paths_draft.screenshots_dir,
-                    ),
-                    (
-                        "Whisper folder (models & CUDA/CPU runtime)",
-                        SettingsPathField::Whisper,
-                        &mut paths_draft.whisper_dir,
-                    ),
-                ];
-
-                for (label, field, value) in rows {
-                    ui.label(RichText::new(label).color(TEXT_SECONDARY).size(11.0));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let reserve = if allow_local_browse { 132.0 } else { 0.0 };
-                        let edit_w = (ui.available_width() - reserve).max(160.0);
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(value)
-                                .desired_width(edit_w)
-                                .font(FontId::monospace(11.5)),
+                    // Section 1: Storage Paths
+                    ui.label(
+                        RichText::new("Storage Paths")
+                            .color(TEXT_PRIMARY)
+                            .size(13.5)
+                            .strong(),
+                    );
+                    if !can_edit_paths {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Connect to Studio Node to view or change storage paths.",
+                                )
+                                .color(TEXT_MUTED)
+                                .size(11.0),
+                            )
+                            .wrap(),
                         );
-                        if (resp.lost_focus()
-                            || (resp.has_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))))
-                            && action == SettingsUiAction::None
-                        {
-                            action = SettingsUiAction::AutoCommitPaths;
+                    }
+
+                    ui.add_enabled_ui(can_edit_paths, |ui| {
+                        let rows: [(&str, SettingsPathField, &mut String); 3] = [
+                            (
+                                "Recordings folder (Full & Hot MP4 / WAV / TXT)",
+                                SettingsPathField::Recordings,
+                                &mut paths_draft.recordings_dir,
+                            ),
+                            (
+                                "Screenshots folder (Clean PNG captures)",
+                                SettingsPathField::Screenshots,
+                                &mut paths_draft.screenshots_dir,
+                            ),
+                            (
+                                "Whisper folder (models & CUDA/CPU runtime)",
+                                SettingsPathField::Whisper,
+                                &mut paths_draft.whisper_dir,
+                            ),
+                        ];
+
+                        for (label, field, value) in rows {
+                            ui.label(RichText::new(label).color(TEXT_SECONDARY).size(11.0));
+                            ui.horizontal(|ui| {
+                                let browse_w = 68.0_f32;
+                                let open_w = 50.0_f32;
+                                let gap = 5.0_f32;
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let edit_box_w = if allow_local_browse {
+                                    (row_w - browse_w - open_w - gap * 2.0).max(120.0)
+                                } else {
+                                    row_w
+                                };
+                                let resp = ui
+                                    .allocate_ui_with_layout(
+                                        vec2(edit_box_w, 24.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(edit_box_w);
+                                            ui.set_max_width(edit_box_w);
+                                            ui.add(
+                                                egui::TextEdit::singleline(value)
+                                                    .desired_width((edit_box_w - 10.0).max(80.0))
+                                                    .font(FontId::monospace(11.5)),
+                                            )
+                                        },
+                                    )
+                                    .inner;
+                                if (resp.lost_focus()
+                                    || (resp.has_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                                    && action == SettingsUiAction::None
+                                {
+                                    action = SettingsUiAction::AutoCommitPaths;
+                                }
+                                if allow_local_browse {
+                                    if ui
+                                        .add_sized(
+                                            vec2(browse_w, 24.0),
+                                            Button::new(
+                                                RichText::new("Browse…")
+                                                    .size(11.0)
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .fill(BG_RAISED)
+                                            .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
+                                            .corner_radius(CornerRadius::same(4)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = SettingsUiAction::BrowsePath(field);
+                                    }
+                                    if ui
+                                        .add_sized(
+                                            vec2(open_w, 24.0),
+                                            Button::new(
+                                                RichText::new("Open")
+                                                    .size(11.0)
+                                                    .color(TEXT_SECONDARY),
+                                            )
+                                            .fill(BG_RAISED)
+                                            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                                            .corner_radius(CornerRadius::same(4)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = SettingsUiAction::OpenFolder(field);
+                                    }
+                                }
+                            });
                         }
-                        if allow_local_browse {
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if primary_button(ui, "Save paths", None).clicked() {
+                                action = SettingsUiAction::SavePaths;
+                            }
+                            if secondary_button(ui, "Reset defaults").clicked() {
+                                action = SettingsUiAction::ResetPaths;
+                            }
+                        });
+                    });
+
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // Section 2: Config & Backups
+                    ui.label(
+                        RichText::new("Config & Backups")
+                            .color(TEXT_PRIMARY)
+                            .size(13.5)
+                            .strong(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Auto-save active · {} · {} backups",
+                                backup_view.config_filename,
+                                backup_view.backups.len()
+                            ))
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Last saved: {}", backup_view.last_saved_label))
+                                .font(FontId::monospace(10.5))
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                    if !backup_view.status_note.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(backup_view.status_note)
+                                    .color(WARN_AMBER)
+                                    .size(10.5),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if primary_button(ui, "Save & Backup Now", None).clicked() {
+                            action = SettingsUiAction::SaveConfigNow;
+                        }
+                        if secondary_button(ui, "Open Backups").clicked() {
+                            action = SettingsUiAction::OpenBackupsFolder;
+                        }
+                    });
+                    if !backup_view.backups.is_empty() {
+                        let max_idx = backup_view.backups.len() - 1;
+                        if *backup_view.selected_idx > max_idx {
+                            *backup_view.selected_idx = 0;
+                        }
+                        let sel = backup_view.backups[*backup_view.selected_idx];
+                        let sel_text = format!("{} ({} B)", sel.label, sel.size_bytes);
+                        ui.horizontal(|ui| {
+                            let restore_w = 72.0_f32;
+                            let gap = 6.0_f32;
+                            ui.spacing_mut().item_spacing.x = gap;
+                            let combo_w = (row_w - restore_w - gap).max(140.0);
+                            studio_combo_box(ui, "cfg_backup_select", sel_text, combo_w, |ui| {
+                                for (i, item) in backup_view.backups.iter().enumerate() {
+                                    let txt = format!("{} ({} B)", item.label, item.size_bytes);
+                                    ui.push_id(i, |ui| {
+                                        if combo_selectable_item(
+                                            ui,
+                                            *backup_view.selected_idx == i,
+                                            &txt,
+                                            Some(txt.as_str()),
+                                        )
+                                        .clicked()
+                                        {
+                                            *backup_view.selected_idx = i;
+                                        }
+                                    });
+                                }
+                            });
                             if ui
-                                .add(
+                                .add_sized(
+                                    vec2(restore_w, 26.0),
                                     Button::new(
-                                        RichText::new("Browse…").size(11.0).color(TEXT_PRIMARY),
+                                        RichText::new("Restore").color(TEXT_PRIMARY).size(12.0),
                                     )
                                     .fill(BG_RAISED)
                                     .stroke(Stroke::new(1.0_f32, HAIRLINE_STRONG))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .min_size(vec2(66.0, 24.0)),
+                                    .corner_radius(CornerRadius::same(RADIUS_CONTROL)),
                                 )
                                 .clicked()
                             {
-                                action = SettingsUiAction::BrowsePath(field);
-                            }
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("Open").size(11.0).color(TEXT_SECONDARY),
-                                    )
-                                    .fill(BG_RAISED)
-                                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .min_size(vec2(52.0, 24.0)),
-                                )
-                                .clicked()
-                            {
-                                action = SettingsUiAction::OpenFolder(field);
-                            }
-                        }
-                    });
-                }
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if primary_button(ui, "Save paths", None).clicked() {
-                        action = SettingsUiAction::SavePaths;
-                    }
-                    if secondary_button(ui, "Reset defaults").clicked() {
-                        action = SettingsUiAction::ResetPaths;
-                    }
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
-
-            // Section 2: Config & Backups
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Config & Backups")
-                        .color(TEXT_PRIMARY)
-                        .size(13.5)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Auto-save active · {} · {} backups",
-                        backup_view.config_filename,
-                        backup_view.backups.len()
-                    ))
-                    .color(TEXT_MUTED)
-                    .size(11.0),
-                );
-            });
-            ui.label(
-                RichText::new(format!("Last saved: {}", backup_view.last_saved_label))
-                    .font(FontId::monospace(10.5))
-                    .color(TEXT_SECONDARY),
-            );
-            if !backup_view.status_note.is_empty() {
-                ui.label(
-                    RichText::new(backup_view.status_note)
-                        .color(WARN_AMBER)
-                        .size(10.5),
-                );
-            }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if primary_button(ui, "Save & Backup Now", None).clicked() {
-                    action = SettingsUiAction::SaveConfigNow;
-                }
-                if secondary_button(ui, "Open Backups").clicked() {
-                    action = SettingsUiAction::OpenBackupsFolder;
-                }
-            });
-            if !backup_view.backups.is_empty() {
-                let max_idx = backup_view.backups.len() - 1;
-                if *backup_view.selected_idx > max_idx {
-                    *backup_view.selected_idx = 0;
-                }
-                let sel = backup_view.backups[*backup_view.selected_idx];
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let combo_w = (ui.available_width() - 86.0).max(160.0);
-                    egui::ComboBox::from_id_salt("cfg_backup_select")
-                        .selected_text(format!("{} ({} B)", sel.label, sel.size_bytes))
-                        .truncate()
-                        .width(combo_w)
-                        .show_ui(ui, |ui| {
-                            for (i, item) in backup_view.backups.iter().enumerate() {
-                                if ui
-                                    .selectable_label(
-                                        *backup_view.selected_idx == i,
-                                        format!("{} ({} B)", item.label, item.size_bytes),
-                                    )
-                                    .clicked()
-                                {
-                                    *backup_view.selected_idx = i;
-                                }
+                                let chosen = backup_view.backups[*backup_view.selected_idx];
+                                action = SettingsUiAction::RestoreBackup(chosen.path.to_string());
                             }
                         });
-                    if secondary_button(ui, "Restore").clicked() {
-                        let chosen = backup_view.backups[*backup_view.selected_idx];
-                        action = SettingsUiAction::RestoreBackup(chosen.path.to_string());
                     }
-                });
-            }
 
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
 
-            // Section 3: Application Updates
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("App Updates")
-                        .color(TEXT_PRIMARY)
-                        .size(13.5)
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(format!("v{}", updater.current_version))
-                        .font(FontId::monospace(11.0))
-                        .color(TEXT_MUTED),
-                );
-            });
-
-            match updater.status {
-                UpdaterStatusView::Idle => {
-                    ui.label(
-                        RichText::new("Check GitHub Releases for a newer version of studio-rs.")
-                            .color(TEXT_MUTED)
-                            .size(11.0),
-                    );
-                    if secondary_button(ui, "Check for updates").clicked() {
-                        action = SettingsUiAction::CheckUpdates;
-                    }
-                }
-                UpdaterStatusView::Checking => {
+                    // Section 3: Application Updates
                     ui.horizontal(|ui| {
-                        ui.spinner();
                         ui.label(
-                            RichText::new("Checking GitHub Releases…")
-                                .color(TEXT_SECONDARY)
-                                .size(11.5),
+                            RichText::new("App Updates")
+                                .color(TEXT_PRIMARY)
+                                .size(13.5)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(format!("v{}", updater.current_version))
+                                .font(FontId::monospace(11.0))
+                                .color(TEXT_MUTED),
                         );
                     });
-                }
-                UpdaterStatusView::UpToDate { checked_version } => {
-                    ui.horizontal(|ui| {
-                        tally_badge(ui, TallyState::Live, &format!("Up to date (v{checked_version})"));
-                        if secondary_button(ui, "Check again").clicked() {
-                            action = SettingsUiAction::CheckUpdates;
+
+                    match updater.status {
+                        UpdaterStatusView::Idle => {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Check GitHub Releases for a newer version of studio-rs.",
+                                    )
+                                    .color(TEXT_MUTED)
+                                    .size(11.0),
+                                )
+                                .wrap(),
+                            );
+                            if secondary_button(ui, "Check for updates").clicked() {
+                                action = SettingsUiAction::CheckUpdates;
+                            }
                         }
-                    });
-                }
-                UpdaterStatusView::UpdateAvailable {
-                    version,
-                    release_notes,
-                    asset_size_bytes,
-                } => {
-                    let size_mb = asset_size_bytes as f64 / (1024.0 * 1024.0);
-                    ui.horizontal(|ui| {
-                        tally_badge(ui, TallyState::Standby, &format!("v{version} available"));
-                        if asset_size_bytes > 0 {
+                        UpdaterStatusView::Checking => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Checking GitHub Releases…")
+                                        .color(TEXT_SECONDARY)
+                                        .size(11.5),
+                                );
+                            });
+                        }
+                        UpdaterStatusView::UpToDate { checked_version } => {
+                            ui.horizontal(|ui| {
+                                tally_badge(
+                                    ui,
+                                    TallyState::Live,
+                                    &format!("Up to date (v{checked_version})"),
+                                );
+                                if secondary_button(ui, "Check again").clicked() {
+                                    action = SettingsUiAction::CheckUpdates;
+                                }
+                            });
+                        }
+                        UpdaterStatusView::UpdateAvailable {
+                            version,
+                            release_notes,
+                            asset_size_bytes,
+                        } => {
+                            let size_mb = asset_size_bytes as f64 / (1024.0 * 1024.0);
+                            ui.horizontal(|ui| {
+                                tally_badge(
+                                    ui,
+                                    TallyState::Standby,
+                                    &format!("v{version} available"),
+                                );
+                                if asset_size_bytes > 0 {
+                                    ui.label(
+                                        RichText::new(format!("{size_mb:.1} MB"))
+                                            .font(FontId::monospace(10.5))
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                            });
+                            if !release_notes.is_empty() {
+                                let notes_w = (row_w - 22.0).max(200.0);
+                                Frame::new()
+                                    .fill(BG_CHROME)
+                                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                                    .corner_radius(CornerRadius::same(RADIUS_KEYCAP))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(notes_w);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("update_changelog_scroll")
+                                            .max_height(140.0)
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(release_notes)
+                                                            .color(TEXT_SECONDARY)
+                                                            .size(11.0),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                    });
+                            }
+                            ui.horizontal(|ui| {
+                                if primary_button(ui, "Download & install", None).clicked() {
+                                    action = SettingsUiAction::InstallUpdate;
+                                }
+                                if secondary_button(ui, "Check again").clicked() {
+                                    action = SettingsUiAction::CheckUpdates;
+                                }
+                            });
+                        }
+                        UpdaterStatusView::Downloading { version, progress } => {
                             ui.label(
-                                RichText::new(format!("{size_mb:.1} MB"))
-                                    .font(FontId::monospace(10.5))
-                                    .color(TEXT_MUTED),
+                                RichText::new(format!("Downloading v{version}…"))
+                                    .color(TEXT_SECONDARY)
+                                    .size(11.5),
+                            );
+                            ui.add(
+                                egui::ProgressBar::new(progress.clamp(0.0, 1.0))
+                                    .show_percentage(),
                             );
                         }
-                    });
-                    if !release_notes.is_empty() {
-                        Frame::new()
-                            .fill(BG_CHROME)
-                            .stroke(Stroke::new(1.0_f32, HAIRLINE))
-                            .corner_radius(CornerRadius::same(RADIUS_KEYCAP))
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                egui::ScrollArea::vertical()
-                                    .id_salt("update_changelog_scroll")
-                                    .max_height(140.0)
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(release_notes)
-                                                    .color(TEXT_SECONDARY)
-                                                    .size(11.0),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
+                        UpdaterStatusView::Installing { version } => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(format!("Installing v{version}…"))
+                                        .color(TEXT_SECONDARY)
+                                        .size(11.5),
+                                );
                             });
+                        }
+                        UpdaterStatusView::ReadyToRestart { version } => {
+                            tally_badge(
+                                ui,
+                                TallyState::Live,
+                                &format!("v{version} installed — restart to finish"),
+                            );
+                            ui.horizontal(|ui| {
+                                if primary_button(ui, "Restart now", None).clicked() {
+                                    action = SettingsUiAction::RestartApp;
+                                }
+                            });
+                        }
+                        UpdaterStatusView::Error(msg) => {
+                            ui.add(
+                                egui::Label::new(RichText::new(msg).color(ALERT_RED).size(11.0))
+                                    .wrap(),
+                            );
+                            if secondary_button(ui, "Retry check").clicked() {
+                                action = SettingsUiAction::CheckUpdates;
+                            }
+                        }
                     }
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Download & install", None).clicked() {
-                            action = SettingsUiAction::InstallUpdate;
-                        }
-                        if secondary_button(ui, "Check again").clicked() {
-                            action = SettingsUiAction::CheckUpdates;
-                        }
-                    });
-                }
-                UpdaterStatusView::Downloading { version, progress } => {
-                    ui.label(
-                        RichText::new(format!("Downloading v{version}…"))
-                            .color(TEXT_SECONDARY)
-                            .size(11.5),
-                    );
-                    ui.add(
-                        egui::ProgressBar::new(progress.clamp(0.0, 1.0)).show_percentage(),
-                    );
-                }
-                UpdaterStatusView::Installing { version } => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(format!("Installing v{version}…"))
-                                .color(TEXT_SECONDARY)
-                                .size(11.5),
-                        );
-                    });
-                }
-                UpdaterStatusView::ReadyToRestart { version } => {
-                    tally_badge(
-                        ui,
-                        TallyState::Live,
-                        &format!("v{version} installed — restart to finish"),
-                    );
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "Restart now", None).clicked() {
-                            action = SettingsUiAction::RestartApp;
-                        }
-                    });
-                }
-                UpdaterStatusView::Error(msg) => {
-                    ui.label(RichText::new(msg).color(ALERT_RED).size(11.0));
-                    if secondary_button(ui, "Retry check").clicked() {
-                        action = SettingsUiAction::CheckUpdates;
-                    }
-                }
-            }
+                });
         });
 
     *open = is_open;
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_input(screen: Rect, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn pointer_click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn run_settings_frames(
+        ctx: &egui::Context,
+        screen: Rect,
+        frames: usize,
+    ) -> Rect {
+        let mut open = true;
+        let mut paths = StoragePaths {
+            recordings_dir: r"C:\VeryLongDirectoryName\BroadcastStudio\SubFolder\Recordings\Production2026".into(),
+            screenshots_dir: r"C:\VeryLongDirectoryName\BroadcastStudio\SubFolder\Screenshots\CleanFeed".into(),
+            whisper_dir: r"C:\VeryLongDirectoryName\BroadcastStudio\SubFolder\Whisper\ModelsAndRuntimes".into(),
+        };
+        let backups = [
+            ConfigBackupItem {
+                path: "config_backups/config_20261231_120001.json",
+                label: "2026-12-31 12:00:01 UTC (Auto backup snapshot with extra text)",
+                size_bytes: 1842,
+            },
+            ConfigBackupItem {
+                path: "config_backups/config_20261231_115000.json",
+                label: "2026-12-31 11:50:00 UTC",
+                size_bytes: 1810,
+            },
+            ConfigBackupItem {
+                path: "config_backups/config_20261231_114000.json",
+                label: "2026-12-31 11:40:00 UTC",
+                size_bytes: 1795,
+            },
+            ConfigBackupItem {
+                path: "config_backups/config_20261231_113000.json",
+                label: "2026-12-31 11:30:00 UTC",
+                size_bytes: 1780,
+            },
+            ConfigBackupItem {
+                path: "config.json.bak",
+                label: "Latest .bak mirror",
+                size_bytes: 1842,
+            },
+        ];
+        let mut selected_idx = 0usize;
+        let long_notes = "Release v0.5.2 — ".repeat(24) + "\nLine 2\nLine 3\nLine 4\nLine 5";
+        let win_id = egui::Id::new("Settings");
+
+        for _ in 0..frames {
+            let _ = ctx.run(raw_input(screen, Vec::new()), |ctx| {
+                settings_window(
+                    ctx,
+                    &mut open,
+                    &mut paths,
+                    true,
+                    true,
+                    ConfigBackupView {
+                        config_filename: "config.json",
+                        last_saved_label: "2026-12-31 12:00:01 UTC",
+                        status_note: "Recovered config.json from backup (config.json.bak) with extra diagnostic details",
+                        backups: &backups,
+                        selected_idx: &mut selected_idx,
+                    },
+                    UpdaterView {
+                        current_version: "0.5.1",
+                        status: UpdaterStatusView::UpdateAvailable {
+                            version: "0.5.2",
+                            release_notes: long_notes.as_str(),
+                            asset_size_bytes: 11_358_960,
+                        },
+                    },
+                );
+            });
+        }
+
+        ctx.memory(|m| {
+            m.area_rect(win_id)
+                .expect("Settings window area should exist")
+        })
+    }
+
+    #[test]
+    fn settings_window_width_is_stable_and_fits_viewport() {
+        let ctx_lg = egui::Context::default();
+        crate::theme::apply_studio_theme(&ctx_lg);
+        let screen_lg = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let r3 = run_settings_frames(&ctx_lg, screen_lg, 3);
+        let r20 = run_settings_frames(&ctx_lg, screen_lg, 17);
+        assert!(
+            (r20.width() - r3.width()).abs() < 1.0,
+            "Settings width drifted: frame3={} frame20={}",
+            r3.width(),
+            r20.width()
+        );
+        assert!(r20.left() >= 0.0, "left clipped: {}", r20.left());
+        assert!(r20.right() <= screen_lg.right(), "right clipped: {}", r20.right());
+        assert!(r20.top() >= 0.0, "top clipped: {}", r20.top());
+        assert!(r20.bottom() <= screen_lg.bottom(), "bottom clipped: {}", r20.bottom());
+
+        let ctx_sm = egui::Context::default();
+        crate::theme::apply_studio_theme(&ctx_sm);
+        let screen_sm = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 560.0));
+        let rs3 = run_settings_frames(&ctx_sm, screen_sm, 3);
+        let rs10 = run_settings_frames(&ctx_sm, screen_sm, 7);
+        assert!(
+            (rs10.width() - rs3.width()).abs() < 1.0,
+            "Small viewport Settings width drifted: frame3={} frame10={}",
+            rs3.width(),
+            rs10.width()
+        );
+        assert!(rs10.left() >= 0.0 && rs10.right() <= screen_sm.right());
+        assert!(rs10.top() >= 0.0 && rs10.bottom() <= screen_sm.bottom());
+    }
+
+    #[test]
+    fn studio_combo_box_respects_width_and_selects_item() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_studio_theme(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let long_item = |i: usize| format!("Item {i} - {}", "VeryLongAudioOrWindowDeviceName".repeat(4));
+        let items: Vec<String> = (0..5).map(long_item).collect();
+        let mut selected = 0usize;
+        let render = |events: Vec<egui::Event>, selected: &mut usize| {
+            let mut combo_rect = Rect::NOTHING;
+            let mut row_rect = Rect::NOTHING;
+            let mut item2_rect = Rect::NOTHING;
+            let mut popup_id = egui::Id::NULL;
+            let _ = ctx.run(raw_input(screen, events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(236.0);
+                    let row = ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let cb = studio_combo_box(
+                            ui,
+                            "test_bounded_combo",
+                            items[*selected].as_str(),
+                            158.0,
+                            |ui| {
+                                for (i, label) in items.iter().enumerate() {
+                                    let r = combo_selectable_item(
+                                        ui,
+                                        *selected == i,
+                                        label.as_str(),
+                                        Some(label.as_str()),
+                                    );
+                                    if i == 2 {
+                                        item2_rect = r.rect;
+                                    }
+                                    if r.clicked() {
+                                        *selected = i;
+                                    }
+                                }
+                            },
+                        );
+                        combo_rect = cb.response.rect;
+                        popup_id = cb.response.id.with("popup");
+                        let _ = ui.add_sized(vec2(72.0, 26.0), Button::new("Refresh"));
+                    });
+                    row_rect = row.response.rect;
+                });
+            });
+            (combo_rect, row_rect, item2_rect, popup_id)
+        };
+
+        let (combo_rect, row_rect, _, popup_id) = render(Vec::new(), &mut selected);
+        assert!(
+            combo_rect.width() <= 158.5,
+            "ComboBox exceeded width: {}",
+            combo_rect.width()
+        );
+        assert!(
+            row_rect.width() <= 236.5,
+            "Row exceeded container width: {}",
+            row_rect.width()
+        );
+
+        // Open popup by clicking the combo button
+        let click_combo = pointer_click_events(combo_rect.center());
+        let _ = render(click_combo, &mut selected);
+        let _ = render(Vec::new(), &mut selected);
+        let (_, _, item2_rect, _) = render(Vec::new(), &mut selected);
+
+        assert!(
+            ctx.memory(|m| m.is_popup_open(popup_id)),
+            "ComboBox popup should be open after click"
+        );
+        let popup_rect = ctx.memory(|m| {
+            m.area_rect(popup_id)
+                .expect("Popup area should exist")
+        });
+        assert!(
+            popup_rect.width() <= 162.0,
+            "Popup exploded horizontally: {}",
+            popup_rect.width()
+        );
+
+        // Select item #2 and verify selection updates and popup closes
+        let click_item2 = pointer_click_events(item2_rect.center());
+        let _ = render(click_item2, &mut selected);
+        let _ = render(Vec::new(), &mut selected);
+        assert_eq!(selected, 2, "Expected item #2 to be selected");
+        assert!(
+            !ctx.memory(|m| m.is_popup_open(popup_id)),
+            "ComboBox popup should close after selection"
+        );
+    }
 }

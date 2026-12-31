@@ -38,13 +38,13 @@ use studio_ui::theme::{
     TEXT_PRIMARY, TEXT_SECONDARY, WARN_AMBER,
 };
 use studio_ui::widgets::{
-    bypass_button, capture_egui_hotkey, equal_action_row, full_record_top_button,
-    hot_record_top_button, hot_record_whisper_card, hotkey_row, layer_row, overlay_inspector,
-    overlay_kind_tag, primary_button, screenshot_top_button, screenshots_card, secondary_button,
-    secondary_button_full, section_card, settings_top_button, settings_window, talkback_button,
-    tally_badge, vu_meter, ConfigBackupItem, ConfigBackupView, HotRecordUiAction, HotkeyRowAction,
-    LayerRowAction, ScreenshotUiAction, SettingsPathField, SettingsUiAction, TallyState,
-    UpdaterStatusView, UpdaterView,
+    bypass_button, capture_egui_hotkey, combo_selectable_item, equal_action_row,
+    full_record_top_button, hot_record_top_button, hot_record_whisper_card, hotkey_row, layer_row,
+    overlay_inspector, overlay_kind_tag, primary_button, screenshot_top_button, screenshots_card,
+    secondary_button, secondary_button_full, section_card, settings_top_button, settings_window,
+    studio_combo_box, talkback_button, tally_badge, vu_meter, ConfigBackupItem, ConfigBackupView,
+    HotRecordUiAction, HotkeyRowAction, LayerRowAction, ScreenshotUiAction, SettingsPathField,
+    SettingsUiAction, TallyState, UpdaterStatusView, UpdaterView,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -1879,7 +1879,7 @@ impl StudioApp {
                     self.recording_hotkey = None;
                     need_hotkey_sync = true;
                 }
-            } else if !ctx.wants_keyboard_input() {
+            } else if !ctx.wants_keyboard_input() && !self.settings_open {
                 // Global in-app keyboard shortcuts (when not typing or recording a hotkey)
                 if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) {
                     need_paste_img = true;
@@ -2063,13 +2063,17 @@ impl StudioApp {
 
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    let combo_w = (ui.available_width() - 68.0).max(100.0);
-                                    let cb = egui::ComboBox::from_id_salt("local_win_add")
-                                        .selected_text("Add local window...")
-                                        .truncate()
-                                        .width(combo_w)
-                                        .show_ui(ui, |ui| {
+                                    let row_w = ui.available_width();
+                                    let btn_w = 72.0_f32;
+                                    let gap = 6.0_f32;
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    let combo_w = (row_w - btn_w - gap).max(100.0);
+                                    let cb = studio_combo_box(
+                                        ui,
+                                        "local_win_add",
+                                        "Add local window...",
+                                        combo_w,
+                                        |ui| {
                                             if self.local_windows.is_empty() {
                                                 ui.label(
                                                     egui::RichText::new("No open windows found")
@@ -2079,55 +2083,80 @@ impl StudioApp {
                                             }
                                             for win in &self.local_windows {
                                                 let label = truncate_label(&win.title, 34);
-                                                if ui
-                                                    .selectable_label(
+                                                ui.push_id(win.hwnd, |ui| {
+                                                    if combo_selectable_item(
+                                                        ui,
                                                         false,
-                                                        rtl::ui_rich_text(&label, 12.0, TEXT_PRIMARY),
+                                                        rtl::ui_rich_text(
+                                                            &label,
+                                                            12.0,
+                                                            TEXT_PRIMARY,
+                                                        ),
+                                                        Some(win.title.as_str()),
                                                     )
                                                     .clicked()
-                                                {
-                                                    let id = Uuid::new_v4();
-                                                    let spec = OverlaySpec {
-                                                        id,
-                                                        name: truncate_label(&win.title, 26),
-                                                        kind: OverlayKind::LiveWindow {
-                                                            source_label: win.title.clone(),
-                                                            origin: WindowOrigin::LocalNode,
-                                                        },
-                                                        transform: OverlayTransform {
-                                                            x: 0.12,
-                                                            y: 0.12,
-                                                            width: 0.42,
-                                                            height: 0.42,
-                                                            z_index: (self.overlays.len() as i32 + 1)
-                                                                * 10,
-                                                            ..Default::default()
-                                                        },
-                                                    };
-                                                    self.overlays.push(spec);
-                                                    self.local_window_targets
-                                                        .lock()
-                                                        .unwrap()
-                                                        .insert(id, win.hwnd);
-                                                    self.selected_overlay = Some(id);
-                                                    need_state_push = true;
-                                                }
+                                                    {
+                                                        let id = Uuid::new_v4();
+                                                        let spec = OverlaySpec {
+                                                            id,
+                                                            name: truncate_label(&win.title, 26),
+                                                            kind: OverlayKind::LiveWindow {
+                                                                source_label: win.title.clone(),
+                                                                origin: WindowOrigin::LocalNode,
+                                                            },
+                                                            transform: OverlayTransform {
+                                                                x: 0.12,
+                                                                y: 0.12,
+                                                                width: 0.42,
+                                                                height: 0.42,
+                                                                z_index: (self.overlays.len() as i32
+                                                                    + 1)
+                                                                    * 10,
+                                                                ..Default::default()
+                                                            },
+                                                        };
+                                                        self.overlays.push(spec);
+                                                        self.local_window_targets
+                                                            .lock()
+                                                            .unwrap()
+                                                            .insert(id, win.hwnd);
+                                                        self.selected_overlay = Some(id);
+                                                        need_state_push = true;
+                                                    }
+                                                });
                                             }
-                                        });
+                                        },
+                                    );
                                     let is_open = cb.inner.is_some();
-                                    if cb.response.clicked()
-                                        || (is_open && !self.win_combo_was_open)
+                                    if (!is_open
+                                        && cb.response.hovered()
+                                        && self.last_win_refresh.elapsed()
+                                            >= Duration::from_millis(1000))
                                         || (is_open
+                                            && !self.win_combo_was_open
                                             && self.last_win_refresh.elapsed()
-                                                >= Duration::from_millis(1200))
+                                                >= Duration::from_millis(400))
                                     {
                                         need_refresh_windows = true;
                                     }
                                     self.win_combo_was_open = is_open;
-                                    if is_open {
-                                        ctx.request_repaint_after(Duration::from_millis(400));
-                                    }
-                                    if secondary_button(ui, "Refresh")
+                                    if ui
+                                        .add_sized(
+                                            egui::vec2(btn_w, 26.0),
+                                            egui::Button::new(
+                                                egui::RichText::new("Refresh")
+                                                    .color(TEXT_PRIMARY)
+                                                    .size(12.0),
+                                            )
+                                            .fill(studio_ui::theme::BG_RAISED)
+                                            .stroke(egui::Stroke::new(
+                                                1.0_f32,
+                                                studio_ui::theme::HAIRLINE_STRONG,
+                                            ))
+                                            .corner_radius(egui::CornerRadius::same(
+                                                studio_ui::theme::RADIUS_CONTROL,
+                                            )),
+                                        )
                                         .on_hover_text("Refresh open windows")
                                         .clicked()
                                     {
@@ -2239,15 +2268,20 @@ impl StudioApp {
                                     .find(|d| d.id == active_vid)
                                     .map(|d| d.name.as_str())
                                     .unwrap_or("Select device...");
-                                egui::ComboBox::from_id_salt("video_dev")
-                                    .selected_text(active_vid_name)
-                                    .truncate()
-                                    .width((ui.available_width() - 2.0).max(120.0))
-                                    .show_ui(ui, |ui| {
+                                studio_combo_box(
+                                    ui,
+                                    "video_dev",
+                                    active_vid_name,
+                                    (ui.available_width() - 2.0).max(120.0),
+                                    |ui| {
                                         for d in &self.video_devices {
-                                            if ui
-                                                .selectable_label(d.id == active_vid, &d.name)
-                                                .clicked()
+                                            if combo_selectable_item(
+                                                ui,
+                                                d.id == active_vid,
+                                                &d.name,
+                                                Some(d.name.as_str()),
+                                            )
+                                            .clicked()
                                             {
                                                 self.video_capture.select_device(d.id.clone());
                                                 self.node_config.video_device = Some(d.id.clone());
@@ -2255,7 +2289,8 @@ impl StudioApp {
                                                 need_state_push = true;
                                             }
                                         }
-                                    });
+                                    },
+                                );
                             },
                         );
 
@@ -2285,28 +2320,33 @@ impl StudioApp {
                                         .color(TEXT_MUTED)
                                         .size(11.5),
                                 );
-                                egui::ComboBox::from_id_salt("audio_in")
-                                    .selected_text(in_sel.as_deref().unwrap_or("None"))
-                                    .truncate()
-                                    .width((ui.available_width() - 2.0).max(120.0))
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_label(in_sel.is_none(), "None").clicked() {
+                                studio_combo_box(
+                                    ui,
+                                    "audio_in",
+                                    in_sel.as_deref().unwrap_or("None"),
+                                    (ui.available_width() - 2.0).max(120.0),
+                                    |ui| {
+                                        if combo_selectable_item(ui, in_sel.is_none(), "None", None)
+                                            .clicked()
+                                        {
                                             in_sel = None;
                                             audio_changed = true;
                                         }
                                         for d in &self.audio_inputs {
-                                            if ui
-                                                .selectable_label(
-                                                    in_sel.as_deref() == Some(&d.name),
-                                                    &d.name,
-                                                )
-                                                .clicked()
+                                            if combo_selectable_item(
+                                                ui,
+                                                in_sel.as_deref() == Some(&d.name),
+                                                &d.name,
+                                                Some(d.name.as_str()),
+                                            )
+                                            .clicked()
                                             {
                                                 in_sel = Some(d.name.clone());
                                                 audio_changed = true;
                                             }
                                         }
-                                    });
+                                    },
+                                );
                                 ui.add_space(2.0);
                                 vu_meter(ui, peak);
 
@@ -2329,31 +2369,38 @@ impl StudioApp {
                                         audio_changed = true;
                                     }
                                 });
-                                egui::ComboBox::from_id_salt("audio_out")
-                                    .selected_text(out_sel.as_deref().unwrap_or("System default"))
-                                    .truncate()
-                                    .width((ui.available_width() - 2.0).max(120.0))
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_label(out_sel.is_none(), "System default")
-                                            .clicked()
+                                studio_combo_box(
+                                    ui,
+                                    "audio_out",
+                                    out_sel.as_deref().unwrap_or("System default"),
+                                    (ui.available_width() - 2.0).max(120.0),
+                                    |ui| {
+                                        if combo_selectable_item(
+                                            ui,
+                                            out_sel.is_none(),
+                                            "System default",
+                                            None,
+                                        )
+                                        .clicked()
                                         {
                                             out_sel = None;
                                             audio_changed = true;
                                         }
                                         for d in &self.audio_outputs {
-                                            if ui
-                                                .selectable_label(
-                                                    out_sel.as_deref() == Some(&d.name),
-                                                    &d.name,
-                                                )
-                                                .clicked()
+                                            if combo_selectable_item(
+                                                ui,
+                                                out_sel.as_deref() == Some(&d.name),
+                                                &d.name,
+                                                Some(d.name.as_str()),
+                                            )
+                                            .clicked()
                                             {
                                                 out_sel = Some(d.name.clone());
                                                 audio_changed = true;
                                             }
                                         }
-                                    });
+                                    },
+                                );
                                 if ui
                                     .add(
                                         egui::Slider::new(&mut gain, 0.0..=2.0)
@@ -2387,31 +2434,38 @@ impl StudioApp {
                                         audio_changed = true;
                                     }
                                 });
-                                egui::ComboBox::from_id_salt("mon_audio_out")
-                                    .selected_text(mon_out.as_deref().unwrap_or("System default"))
-                                    .truncate()
-                                    .width((ui.available_width() - 2.0).max(120.0))
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_label(mon_out.is_none(), "System default")
-                                            .clicked()
+                                studio_combo_box(
+                                    ui,
+                                    "mon_audio_out",
+                                    mon_out.as_deref().unwrap_or("System default"),
+                                    (ui.available_width() - 2.0).max(120.0),
+                                    |ui| {
+                                        if combo_selectable_item(
+                                            ui,
+                                            mon_out.is_none(),
+                                            "System default",
+                                            None,
+                                        )
+                                        .clicked()
                                         {
                                             mon_out = None;
                                             audio_changed = true;
                                         }
                                         for d in &self.audio_outputs {
-                                            if ui
-                                                .selectable_label(
-                                                    mon_out.as_deref() == Some(&d.name),
-                                                    &d.name,
-                                                )
-                                                .clicked()
+                                            if combo_selectable_item(
+                                                ui,
+                                                mon_out.as_deref() == Some(&d.name),
+                                                &d.name,
+                                                Some(d.name.as_str()),
+                                            )
+                                            .clicked()
                                             {
                                                 mon_out = Some(d.name.clone());
                                                 audio_changed = true;
                                             }
                                         }
-                                    });
+                                    },
+                                );
                                 if ui
                                     .add(
                                         egui::Slider::new(&mut mon_gain, 0.0..=2.0)
@@ -2506,65 +2560,72 @@ impl StudioApp {
                                         .color(TEXT_MUTED)
                                         .size(11.5),
                                 );
-                                egui::ComboBox::from_id_salt("tb_mic_in")
-                                    .selected_text(tb_in.as_deref().unwrap_or("None"))
-                                    .truncate()
-                                    .width((ui.available_width() - 2.0).max(120.0))
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_label(tb_in.is_none(), "None").clicked() {
+                                studio_combo_box(
+                                    ui,
+                                    "tb_mic_in",
+                                    tb_in.as_deref().unwrap_or("None"),
+                                    (ui.available_width() - 2.0).max(120.0),
+                                    |ui| {
+                                        if combo_selectable_item(ui, tb_in.is_none(), "None", None)
+                                            .clicked()
+                                        {
                                             tb_in = None;
                                             tb_enabled = false;
                                             tb_changed = true;
                                         }
                                         for d in &self.audio_inputs {
-                                            if ui
-                                                .selectable_label(
-                                                    tb_in.as_deref() == Some(&d.name),
-                                                    &d.name,
-                                                )
-                                                .clicked()
+                                            if combo_selectable_item(
+                                                ui,
+                                                tb_in.as_deref() == Some(&d.name),
+                                                &d.name,
+                                                Some(d.name.as_str()),
+                                            )
+                                            .clicked()
                                             {
                                                 tb_in = Some(d.name.clone());
                                                 tb_changed = true;
                                             }
                                         }
-                                    });
+                                    },
+                                );
 
                                 ui.label(
                                     egui::RichText::new("Playback (Output)")
                                         .color(TEXT_MUTED)
                                         .size(11.5),
                                 );
-                                egui::ComboBox::from_id_salt("tb_out")
-                                    .selected_text(
-                                        tb_out.as_deref().unwrap_or("Same as User 1 headphones"),
-                                    )
-                                    .truncate()
-                                    .width((ui.available_width() - 2.0).max(120.0))
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_label(
-                                                tb_out.is_none(),
-                                                "Same as User 1 headphones",
-                                            )
-                                            .clicked()
+                                studio_combo_box(
+                                    ui,
+                                    "tb_out",
+                                    tb_out.as_deref().unwrap_or("Same as User 1 headphones"),
+                                    (ui.available_width() - 2.0).max(120.0),
+                                    |ui| {
+                                        if combo_selectable_item(
+                                            ui,
+                                            tb_out.is_none(),
+                                            "Same as User 1 headphones",
+                                            None,
+                                        )
+                                        .clicked()
                                         {
                                             tb_out = None;
                                             tb_changed = true;
                                         }
                                         for d in &self.audio_outputs {
-                                            if ui
-                                                .selectable_label(
-                                                    tb_out.as_deref() == Some(&d.name),
-                                                    &d.name,
-                                                )
-                                                .clicked()
+                                            if combo_selectable_item(
+                                                ui,
+                                                tb_out.as_deref() == Some(&d.name),
+                                                &d.name,
+                                                Some(d.name.as_str()),
+                                            )
+                                            .clicked()
                                             {
                                                 tb_out = Some(d.name.clone());
                                                 tb_changed = true;
                                             }
                                         }
-                                    });
+                                    },
+                                );
 
                                 if ui.checkbox(&mut tb_ptt, "Push-to-talk (hold)").changed() {
                                     tb_changed = true;
@@ -2677,18 +2738,20 @@ impl StudioApp {
                                     .get(self.projector_monitor_index)
                                     .map(|m| m.name.as_str())
                                     .unwrap_or("No monitor");
-                                egui::ComboBox::from_id_salt("projector_mon")
-                                    .selected_text(mon_label)
-                                    .truncate()
-                                    .width((ui.available_width() - 2.0).max(120.0))
-                                    .show_ui(ui, |ui| {
+                                studio_combo_box(
+                                    ui,
+                                    "projector_mon",
+                                    mon_label,
+                                    (ui.available_width() - 2.0).max(120.0),
+                                    |ui| {
                                         for m in &self.monitors {
-                                            if ui
-                                                .selectable_label(
-                                                    self.projector_monitor_index == m.index,
-                                                    &m.name,
-                                                )
-                                                .clicked()
+                                            if combo_selectable_item(
+                                                ui,
+                                                self.projector_monitor_index == m.index,
+                                                &m.name,
+                                                Some(m.name.as_str()),
+                                            )
+                                            .clicked()
                                             {
                                                 self.projector_monitor_index = m.index;
                                                 self.preferred_projector_monitor = Some(m.index);
@@ -2700,7 +2763,8 @@ impl StudioApp {
                                                 need_state_push = true;
                                             }
                                         }
-                                    });
+                                    },
+                                );
                                 if ui
                                     .checkbox(&mut self.projector_topmost, "Always on top")
                                     .changed()
