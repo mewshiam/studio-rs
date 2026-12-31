@@ -2,6 +2,17 @@
 
 All notable changes to `studio-rs` are documented in this file.
 
+## [0.5.1] - 2026-12-31
+
+### Added
+- **Auto-Save Config & Rotating Backups (`config.json` / `operator_config.json`):** Atomic writes (`<file>.tmp.<pid>` + `sync_all` + retry rename) with a live `.bak` mirror and up to 20 rotating timestamped snapshots in `config_backups/` (auto-throttled every 10s, plus immediate manual snapshots). Automatic corruption preservation (`<file>.corrupt.<ts>`) and fallback recovery from `.bak` or newest valid snapshot on launch.
+- **Config & Backups Settings UI:** Added **Config & Backups** section inside **Settings** in both `studio-node` and `operator-desk` showing auto-save status, last saved UTC timestamp, backup count, **Save & Backup Now**, **Open Backups**, and a backup selector with 1-click **Restore** (validating JSON and taking a safety snapshot first).
+- **Auto-Refreshing Window Pickers:** Live window dropdowns now automatically re-enumerate open windows on click/open and periodically while open (plus manual `Refresh` and empty-state labels) across `studio-node` (`local_win_add`) and `operator-desk` (both local `s3_win_share` and System 2 `s2_win_cap` via new `ClientMessage::RefreshWindows`). No restart needed to detect newly opened windows.
+- **Display 2 Auto-Open Option:** Added **Auto-open on launch** checkbox in `studio-node`'s Display 2 Projector card, persisted automatically.
+
+### Fixed
+- **Full Setting Persistence & Startup Restore:** Persisted previously unpersisted settings in `NodeConfig` (`video_device`, `projector_topmost`, `audio_muted`, `monitor_muted`, `talkback_enabled`), fixed startup `preferred_projector_monitor` restoration, and wired immediate/300ms-debounced auto-save plus exit/restart flush in both `studio-node` and `operator-desk` (including `Node` address, `Token`, hotkeys, sliders, and storage paths).
+
 ## [0.5.0] - 2026-12-30
 
 ### Added
