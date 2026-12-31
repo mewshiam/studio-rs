@@ -2323,7 +2323,7 @@ impl StudioApp {
                                 studio_combo_box(
                                     ui,
                                     "audio_in",
-                                    in_sel.as_deref().unwrap_or("None"),
+                                    in_sel.as_deref().unwrap_or("None").to_owned(),
                                     (ui.available_width() - 2.0).max(120.0),
                                     |ui| {
                                         if combo_selectable_item(ui, in_sel.is_none(), "None", None)
@@ -2372,7 +2372,7 @@ impl StudioApp {
                                 studio_combo_box(
                                     ui,
                                     "audio_out",
-                                    out_sel.as_deref().unwrap_or("System default"),
+                                    out_sel.as_deref().unwrap_or("System default").to_owned(),
                                     (ui.available_width() - 2.0).max(120.0),
                                     |ui| {
                                         if combo_selectable_item(
@@ -2437,7 +2437,7 @@ impl StudioApp {
                                 studio_combo_box(
                                     ui,
                                     "mon_audio_out",
-                                    mon_out.as_deref().unwrap_or("System default"),
+                                    mon_out.as_deref().unwrap_or("System default").to_owned(),
                                     (ui.available_width() - 2.0).max(120.0),
                                     |ui| {
                                         if combo_selectable_item(
@@ -2563,7 +2563,7 @@ impl StudioApp {
                                 studio_combo_box(
                                     ui,
                                     "tb_mic_in",
-                                    tb_in.as_deref().unwrap_or("None"),
+                                    tb_in.as_deref().unwrap_or("None").to_owned(),
                                     (ui.available_width() - 2.0).max(120.0),
                                     |ui| {
                                         if combo_selectable_item(ui, tb_in.is_none(), "None", None)
@@ -2597,7 +2597,10 @@ impl StudioApp {
                                 studio_combo_box(
                                     ui,
                                     "tb_out",
-                                    tb_out.as_deref().unwrap_or("Same as User 1 headphones"),
+                                    tb_out
+                                        .as_deref()
+                                        .unwrap_or("Same as User 1 headphones")
+                                        .to_owned(),
                                     (ui.available_width() - 2.0).max(120.0),
                                     |ui| {
                                         if combo_selectable_item(

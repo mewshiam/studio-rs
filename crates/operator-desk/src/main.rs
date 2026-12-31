@@ -1278,7 +1278,7 @@ impl eframe::App for OperatorApp {
                             studio_combo_box(
                                 ui,
                                 "r_audio_in",
-                                a_in.as_deref().unwrap_or("None"),
+                                a_in.as_deref().unwrap_or("None").to_owned(),
                                 (ui.available_width() - 2.0).max(120.0),
                                 |ui| {
                                     if combo_selectable_item(ui, a_in.is_none(), "None", None)
@@ -1327,7 +1327,7 @@ impl eframe::App for OperatorApp {
                             studio_combo_box(
                                 ui,
                                 "r_audio_out",
-                                a_out.as_deref().unwrap_or("System default"),
+                                a_out.as_deref().unwrap_or("System default").to_owned(),
                                 (ui.available_width() - 2.0).max(120.0),
                                 |ui| {
                                     if combo_selectable_item(
@@ -1392,7 +1392,7 @@ impl eframe::App for OperatorApp {
                             studio_combo_box(
                                 ui,
                                 "r_mon_audio_out",
-                                mon_out.as_deref().unwrap_or("System default"),
+                                mon_out.as_deref().unwrap_or("System default").to_owned(),
                                 (ui.available_width() - 2.0).max(120.0),
                                 |ui| {
                                     if combo_selectable_item(
@@ -1508,7 +1508,7 @@ impl eframe::App for OperatorApp {
                             studio_combo_box(
                                 ui,
                                 "r_tb_mic_in",
-                                tb_in.as_deref().unwrap_or("None"),
+                                tb_in.as_deref().unwrap_or("None").to_owned(),
                                 (ui.available_width() - 2.0).max(120.0),
                                 |ui| {
                                     if combo_selectable_item(ui, tb_in.is_none(), "None", None)
@@ -1542,7 +1542,10 @@ impl eframe::App for OperatorApp {
                             studio_combo_box(
                                 ui,
                                 "r_tb_out",
-                                tb_out.as_deref().unwrap_or("Same as User 1 headphones"),
+                                tb_out
+                                    .as_deref()
+                                    .unwrap_or("Same as User 1 headphones")
+                                    .to_owned(),
                                 (ui.available_width() - 2.0).max(120.0),
                                 |ui| {
                                     if combo_selectable_item(
