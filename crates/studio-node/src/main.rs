@@ -23,6 +23,7 @@ use clap::Parser;
 use compositor::{Compositor, LocalMonitorTarget, PreviewReadback};
 use config::NodeConfig;
 use net_transport::server::ServerHandle;
+use protocol::config_store::{format_now_utc_display, ConfigBackupInfo, SaveOutcome};
 use protocol::{
     AudioDeviceInfo, CaptureDeviceInfo, ClientMessage, HotRecordState, MonitorInfo,
     NodeStateSnapshot, OverlayId, OverlayKind, OverlaySpec, OverlayTransform, ScreenshotEntry,
@@ -41,8 +42,9 @@ use studio_ui::widgets::{
     hot_record_top_button, hot_record_whisper_card, hotkey_row, layer_row, overlay_inspector,
     overlay_kind_tag, primary_button, screenshot_top_button, screenshots_card, secondary_button,
     secondary_button_full, section_card, settings_top_button, settings_window, talkback_button,
-    tally_badge, vu_meter, HotRecordUiAction, HotkeyRowAction, LayerRowAction, ScreenshotUiAction,
-    SettingsPathField, SettingsUiAction, TallyState, UpdaterStatusView, UpdaterView,
+    tally_badge, vu_meter, ConfigBackupItem, ConfigBackupView, HotRecordUiAction, HotkeyRowAction,
+    LayerRowAction, ScreenshotUiAction, SettingsPathField, SettingsUiAction, TallyState,
+    UpdaterStatusView, UpdaterView,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -174,11 +176,18 @@ struct StudioApp {
     settings_paths_draft: StoragePaths,
     screenshots: Vec<ScreenshotEntry>,
     latest_screenshot_tex: Option<(egui::TextureHandle, u32, u32)>,
+    config_dirty_since: Option<Instant>,
+    last_config_saved_label: String,
+    config_backup_status: String,
+    config_backups: Vec<ConfigBackupInfo>,
+    selected_backup_idx: usize,
+    win_combo_was_open: bool,
+    last_win_refresh: Instant,
 }
 
 impl StudioApp {
     fn new(args: Args) -> anyhow::Result<Self> {
-        let mut cfg = NodeConfig::load_or_create();
+        let (mut cfg, recovered_from) = NodeConfig::load_or_create();
         cfg.storage_paths = cfg.storage_paths.normalized();
         if let Some(p) = args.port {
             cfg.port = p;
@@ -192,7 +201,10 @@ impl StudioApp {
         let _ = cfg.save();
 
         let video_devices = enumerate_video_devices();
-        let initial_video = find_preferred_device(&video_devices);
+        let saved_video = cfg.video_device.clone().filter(|id| {
+            id == TEST_PATTERN_DEVICE_ID || video_devices.iter().any(|d| &d.id == id)
+        });
+        let initial_video = saved_video.unwrap_or_else(|| find_preferred_device(&video_devices));
         info!("Initial video device: {initial_video}");
         let video_capture = VideoCaptureHandle::start(initial_video);
 
@@ -230,16 +242,16 @@ impl StudioApp {
             saved_audio_out,
             cfg.audio_passthrough,
             cfg.audio_gain,
-            false,
+            cfg.audio_muted,
             saved_mon_out,
             cfg.monitor_enabled,
             cfg.monitor_gain,
-            false,
+            cfg.monitor_muted,
         );
         audio_engine.configure_talkback(
             saved_tb_in,
             saved_tb_out,
-            false,
+            cfg.talkback_enabled,
             cfg.talkback_push_to_talk,
             cfg.talkback_gain,
             cfg.talkback_ducking,
@@ -386,8 +398,21 @@ impl StudioApp {
         let token = cfg.token.clone();
         let auto_projector = cfg.auto_projector;
         let preferred_projector_monitor = cfg.preferred_projector_monitor;
+        let projector_topmost = cfg.projector_topmost;
         let hide_cursor_on_display2 = cfg.hide_cursor_on_display2;
         let settings_paths_draft = cfg.storage_paths.clone();
+        let config_backups = NodeConfig::list_backups();
+        let (status_banner, last_config_saved_label, config_backup_status) = match recovered_from {
+            Some(src) => {
+                let msg = format!("Recovered config.json from backup ({src})");
+                (msg.clone(), format!("Recovered ({src})"), msg)
+            }
+            None => (
+                "Ready".to_string(),
+                "Loaded".to_string(),
+                String::new(),
+            ),
+        };
 
         Ok(Self {
             node_config: cfg,
@@ -414,7 +439,7 @@ impl StudioApp {
             monitors: Vec::new(),
             projector_monitor_index: 0,
             projector_enabled: false,
-            projector_topmost: true,
+            projector_topmost,
             confine_cursor_to_primary: hide_cursor_on_display2,
             clean_feed_bypass: false,
             cursor_shield,
@@ -453,13 +478,20 @@ impl StudioApp {
             last_state_push: Instant::now(),
             drag_state: None,
             monitor_view: MonitorViewState::default(),
-            status_banner: "Ready".to_string(),
+            status_banner,
             clipboard: arboard::Clipboard::new().ok(),
             updater,
             settings_open: false,
             settings_paths_draft,
             screenshots,
             latest_screenshot_tex: None,
+            config_dirty_since: None,
+            last_config_saved_label,
+            config_backup_status,
+            config_backups,
+            selected_backup_idx: 0,
+            win_combo_was_open: false,
+            last_win_refresh: Instant::now(),
         })
     }
 
@@ -493,12 +525,12 @@ impl StudioApp {
             .find(|m| !m.is_primary)
             .map(|m| m.index)
             .unwrap_or(0);
-        if self.projector_monitor_index >= list.len() {
-            self.projector_monitor_index = self
-                .preferred_projector_monitor
-                .filter(|&i| i < list.len())
-                .unwrap_or(default_ext);
-        } else if self.preferred_projector_monitor.is_none() && self.projector_monitor_index == 0 {
+        if let Some(pref) = self
+            .preferred_projector_monitor
+            .filter(|&i| i < list.len())
+        {
+            self.projector_monitor_index = pref;
+        } else if self.projector_monitor_index >= list.len() || self.projector_monitor_index == 0 {
             self.projector_monitor_index = default_ext;
         }
         self.monitors = list;
@@ -577,8 +609,155 @@ impl StudioApp {
         }
     }
 
-    fn save_config(&self) {
-        let _ = self.node_config.save();
+    fn save_config(&mut self) {
+        self.save_config_now(false);
+    }
+
+    fn mark_config_dirty_debounced(&mut self) {
+        self.config_dirty_since = Some(Instant::now());
+    }
+
+    fn save_config_now(&mut self, force_backup: bool) {
+        let res = if force_backup {
+            self.node_config.save_with_backup()
+        } else {
+            self.node_config.save()
+        };
+        self.config_dirty_since = None;
+        match res {
+            Ok(SaveOutcome::Unchanged) => {
+                if force_backup {
+                    self.config_backup_status = "Config unchanged".to_string();
+                }
+            }
+            Ok(SaveOutcome::Saved { backup_created }) => {
+                self.last_config_saved_label = format_now_utc_display();
+                self.config_backups = NodeConfig::list_backups();
+                if let Some(bp) = backup_created {
+                    let fname = bp
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("backup.json");
+                    if force_backup {
+                        self.config_backup_status = format!("Saved backup: {fname}");
+                        self.status_banner = format!("Saved config & backup: {fname}");
+                    } else {
+                        self.config_backup_status.clear();
+                    }
+                } else if force_backup {
+                    self.config_backup_status = "Saved config.json".to_string();
+                }
+            }
+            Err(e) => {
+                self.config_backup_status = format!("Save failed: {e}");
+                self.status_banner = format!("Config save failed: {e}");
+            }
+        }
+    }
+
+    fn apply_restored_config(&mut self, mut cfg: NodeConfig, event_loop: &ActiveEventLoop) {
+        cfg.storage_paths = cfg.storage_paths.normalized();
+        let shot_dir_changed =
+            cfg.storage_paths.screenshots_dir != self.node_config.storage_paths.screenshots_dir;
+        self.node_config = cfg;
+        self.config_dirty_since = None;
+
+        if let Some(vid) = self.node_config.video_device.clone() {
+            let valid = vid == TEST_PATTERN_DEVICE_ID
+                || self.video_devices.iter().any(|d| d.id == vid);
+            if valid {
+                self.video_capture.select_device(vid);
+            }
+        }
+
+        let audio_in = self
+            .node_config
+            .audio_input
+            .clone()
+            .filter(|n| self.audio_inputs.iter().any(|d| &d.name == n));
+        let audio_out = self
+            .node_config
+            .audio_output
+            .clone()
+            .filter(|n| self.audio_outputs.iter().any(|d| &d.name == n));
+        let mon_out = self
+            .node_config
+            .monitor_output
+            .clone()
+            .filter(|n| self.audio_outputs.iter().any(|d| &d.name == n));
+        let tb_in = self
+            .node_config
+            .talkback_input
+            .clone()
+            .filter(|n| self.audio_inputs.iter().any(|d| &d.name == n));
+        let tb_out = self
+            .node_config
+            .talkback_output
+            .clone()
+            .filter(|n| self.audio_outputs.iter().any(|d| &d.name == n));
+        let rec_in = self
+            .node_config
+            .record_audio_input
+            .clone()
+            .filter(|n| self.audio_inputs.iter().any(|d| &d.name == n));
+
+        self.audio_engine.configure(
+            audio_in,
+            audio_out,
+            self.node_config.audio_passthrough,
+            self.node_config.audio_gain,
+            self.node_config.audio_muted,
+            mon_out,
+            self.node_config.monitor_enabled,
+            self.node_config.monitor_gain,
+            self.node_config.monitor_muted,
+        );
+        self.audio_engine.configure_talkback(
+            tb_in,
+            tb_out,
+            self.node_config.talkback_enabled,
+            self.node_config.talkback_push_to_talk,
+            self.node_config.talkback_gain,
+            self.node_config.talkback_ducking,
+        );
+        self.audio_engine.configure_record_input(rec_in);
+
+        self.auto_projector = self.node_config.auto_projector;
+        self.preferred_projector_monitor = self.node_config.preferred_projector_monitor;
+        if let Some(pref) = self
+            .preferred_projector_monitor
+            .filter(|&i| i < self.monitors.len())
+        {
+            self.projector_monitor_index = pref;
+        }
+        self.projector_topmost = self.node_config.projector_topmost;
+        self.confine_cursor_to_primary = self.node_config.hide_cursor_on_display2;
+        self.settings_paths_draft = self.node_config.storage_paths.clone();
+
+        self.whisper.configure(WhisperConfig {
+            model_id: self.node_config.whisper_model_id.clone(),
+            custom_model_path: self.node_config.whisper_custom_model_path.clone(),
+            language: self.node_config.whisper_language.clone(),
+            use_cuda: self.node_config.whisper_use_cuda,
+            auto_transcribe: self.node_config.whisper_auto_transcribe,
+            whisper_dir: self.node_config.storage_paths.whisper_dir.clone(),
+        });
+
+        if shot_dir_changed {
+            self.screenshots =
+                scan_recent_screenshots(Path::new(&self.node_config.storage_paths.screenshots_dir), 25);
+            self.latest_screenshot_tex = None;
+        }
+
+        self.sync_hotkeys();
+        self.sync_cursor_shield();
+        self.sync_projector_window(event_loop);
+        self.config_backups = NodeConfig::list_backups();
+        self.selected_backup_idx = 0;
+        self.last_config_saved_label = format!("Restored {}", format_now_utc_display());
+        self.config_backup_status = "Config restored from backup".to_string();
+        self.status_banner = "Config restored from backup".to_string();
+        self.push_state_now();
     }
 
     fn sync_hotkeys(&self) {
@@ -829,8 +1008,10 @@ impl StudioApp {
                     if !self.audio_engine.talkback_push_to_talk()
                         && self.audio_engine.talkback_input().is_some()
                     {
-                        self.audio_engine
-                            .set_talkback_enabled(!self.audio_engine.talkback_enabled());
+                        let next = !self.audio_engine.talkback_enabled();
+                        self.audio_engine.set_talkback_enabled(next);
+                        self.node_config.talkback_enabled = next;
+                        self.save_config();
                         dirty = true;
                     }
                 }
@@ -950,7 +1131,9 @@ impl StudioApp {
                 ClientMessage::Auth { .. } | ClientMessage::Ping(_) => {}
                 ClientMessage::SelectVideoDevice(dev) => {
                     let id = dev.unwrap_or_else(|| TEST_PATTERN_DEVICE_ID.to_string());
-                    self.video_capture.select_device(id);
+                    self.video_capture.select_device(id.clone());
+                    self.node_config.video_device = Some(id);
+                    self.save_config();
                     state_dirty = true;
                 }
                 ClientMessage::SetAudioConfig {
@@ -979,9 +1162,11 @@ impl StudioApp {
                     self.node_config.audio_output = output;
                     self.node_config.audio_passthrough = passthrough;
                     self.node_config.audio_gain = gain;
+                    self.node_config.audio_muted = muted;
                     self.node_config.monitor_output = monitor_output;
                     self.node_config.monitor_enabled = monitor_enabled;
                     self.node_config.monitor_gain = monitor_gain;
+                    self.node_config.monitor_muted = monitor_muted;
                     self.save_config();
                     state_dirty = true;
                 }
@@ -1009,6 +1194,7 @@ impl StudioApp {
                     }
                     self.node_config.talkback_input = input;
                     self.node_config.talkback_output = output;
+                    self.node_config.talkback_enabled = enabled;
                     self.node_config.talkback_push_to_talk = push_to_talk;
                     self.node_config.talkback_gain = gain;
                     self.node_config.talkback_ducking = ducking;
@@ -1040,8 +1226,12 @@ impl StudioApp {
                     self.projector_enabled = enabled;
                     self.projector_monitor_index =
                         monitor_index.min(self.monitors.len().saturating_sub(1));
+                    self.preferred_projector_monitor = Some(self.projector_monitor_index);
                     self.projector_topmost = topmost;
                     self.confine_cursor_to_primary = confine_cursor_to_primary;
+                    self.node_config.preferred_projector_monitor =
+                        Some(self.projector_monitor_index);
+                    self.node_config.projector_topmost = topmost;
                     self.node_config.hide_cursor_on_display2 = confine_cursor_to_primary;
                     self.save_config();
                     projector_dirty = true;
@@ -1188,6 +1378,11 @@ impl StudioApp {
                 }
                 ClientMessage::RefreshDevices => {
                     self.refresh_devices(event_loop);
+                }
+                ClientMessage::RefreshWindows => {
+                    self.local_windows = enumerate_windows();
+                    self.last_win_refresh = Instant::now();
+                    state_dirty = true;
                 }
             }
         }
@@ -1616,7 +1811,9 @@ impl StudioApp {
         let mut need_state_push = false;
         let mut need_hotkey_sync = false;
         let mut need_config_save = false;
+        let mut need_config_save_debounced = false;
         let mut need_refresh = false;
+        let mut need_refresh_windows = false;
         let mut need_add_text = false;
         let mut need_paste_img = false;
         let mut need_load_img = false;
@@ -1764,6 +1961,8 @@ impl StudioApp {
                                     if self.settings_open {
                                         self.settings_paths_draft =
                                             self.node_config.storage_paths.clone();
+                                        self.config_backups = NodeConfig::list_backups();
+                                        self.config_backup_status.clear();
                                     }
                                 }
                                 if bypass_button(ui, self.clean_feed_bypass, &cf_hk_label).clicked()
@@ -1863,48 +2062,78 @@ impl StudioApp {
                                 }
 
                                 ui.add_space(4.0);
-                                egui::ComboBox::from_id_salt("local_win_add")
-                                    .selected_text("Add local window...")
-                                    .truncate()
-                                    .width((ui.available_width() - 2.0).max(120.0))
-                                    .show_ui(ui, |ui| {
-                                        for win in &self.local_windows {
-                                            let label = truncate_label(&win.title, 34);
-                                            if ui
-                                                .selectable_label(
-                                                    false,
-                                                    rtl::ui_rich_text(&label, 12.0, TEXT_PRIMARY),
-                                                )
-                                                .clicked()
-                                            {
-                                                let id = Uuid::new_v4();
-                                                let spec = OverlaySpec {
-                                                    id,
-                                                    name: truncate_label(&win.title, 26),
-                                                    kind: OverlayKind::LiveWindow {
-                                                        source_label: win.title.clone(),
-                                                        origin: WindowOrigin::LocalNode,
-                                                    },
-                                                    transform: OverlayTransform {
-                                                        x: 0.12,
-                                                        y: 0.12,
-                                                        width: 0.42,
-                                                        height: 0.42,
-                                                        z_index: (self.overlays.len() as i32 + 1)
-                                                            * 10,
-                                                        ..Default::default()
-                                                    },
-                                                };
-                                                self.overlays.push(spec);
-                                                self.local_window_targets
-                                                    .lock()
-                                                    .unwrap()
-                                                    .insert(id, win.hwnd);
-                                                self.selected_overlay = Some(id);
-                                                need_state_push = true;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let combo_w = (ui.available_width() - 68.0).max(100.0);
+                                    let cb = egui::ComboBox::from_id_salt("local_win_add")
+                                        .selected_text("Add local window...")
+                                        .truncate()
+                                        .width(combo_w)
+                                        .show_ui(ui, |ui| {
+                                            if self.local_windows.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new("No open windows found")
+                                                        .color(TEXT_MUTED)
+                                                        .size(11.5),
+                                                );
                                             }
-                                        }
-                                    });
+                                            for win in &self.local_windows {
+                                                let label = truncate_label(&win.title, 34);
+                                                if ui
+                                                    .selectable_label(
+                                                        false,
+                                                        rtl::ui_rich_text(&label, 12.0, TEXT_PRIMARY),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    let id = Uuid::new_v4();
+                                                    let spec = OverlaySpec {
+                                                        id,
+                                                        name: truncate_label(&win.title, 26),
+                                                        kind: OverlayKind::LiveWindow {
+                                                            source_label: win.title.clone(),
+                                                            origin: WindowOrigin::LocalNode,
+                                                        },
+                                                        transform: OverlayTransform {
+                                                            x: 0.12,
+                                                            y: 0.12,
+                                                            width: 0.42,
+                                                            height: 0.42,
+                                                            z_index: (self.overlays.len() as i32 + 1)
+                                                                * 10,
+                                                            ..Default::default()
+                                                        },
+                                                    };
+                                                    self.overlays.push(spec);
+                                                    self.local_window_targets
+                                                        .lock()
+                                                        .unwrap()
+                                                        .insert(id, win.hwnd);
+                                                    self.selected_overlay = Some(id);
+                                                    need_state_push = true;
+                                                }
+                                            }
+                                        });
+                                    let is_open = cb.inner.is_some();
+                                    if cb.response.clicked()
+                                        || (is_open && !self.win_combo_was_open)
+                                        || (is_open
+                                            && self.last_win_refresh.elapsed()
+                                                >= Duration::from_millis(1200))
+                                    {
+                                        need_refresh_windows = true;
+                                    }
+                                    self.win_combo_was_open = is_open;
+                                    if is_open {
+                                        ctx.request_repaint_after(Duration::from_millis(400));
+                                    }
+                                    if secondary_button(ui, "Refresh")
+                                        .on_hover_text("Refresh open windows")
+                                        .clicked()
+                                    {
+                                        need_refresh_windows = true;
+                                    }
+                                });
 
                                 ui.add_space(6.0);
                                 if self.overlays.is_empty() {
@@ -2021,6 +2250,8 @@ impl StudioApp {
                                                 .clicked()
                                             {
                                                 self.video_capture.select_device(d.id.clone());
+                                                self.node_config.video_device = Some(d.id.clone());
+                                                need_config_save = true;
                                                 need_state_push = true;
                                             }
                                         }
@@ -2040,6 +2271,7 @@ impl StudioApp {
                         let mut mon_gain = self.audio_engine.monitor_gain();
                         let mut mon_muted = self.audio_engine.monitor_muted();
                         let mut audio_changed = false;
+                        let mut audio_slider_changed = false;
                         let peak = self.audio_engine.peak_level().clamp(0.0, 1.0);
 
                         section_card(
@@ -2130,7 +2362,7 @@ impl StudioApp {
                                     )
                                     .changed()
                                 {
-                                    audio_changed = true;
+                                    audio_slider_changed = true;
                                 }
 
                                 ui.add_space(4.0);
@@ -2188,7 +2420,7 @@ impl StudioApp {
                                     )
                                     .changed()
                                 {
-                                    audio_changed = true;
+                                    audio_slider_changed = true;
                                 }
                                 if passthrough
                                     && mon_enabled
@@ -2209,7 +2441,7 @@ impl StudioApp {
                             },
                         );
 
-                        if audio_changed {
+                        if audio_changed || audio_slider_changed {
                             self.audio_engine.configure(
                                 in_sel.clone(),
                                 out_sel.clone(),
@@ -2225,10 +2457,16 @@ impl StudioApp {
                             self.node_config.audio_output = out_sel;
                             self.node_config.audio_passthrough = passthrough;
                             self.node_config.audio_gain = gain;
+                            self.node_config.audio_muted = muted;
                             self.node_config.monitor_output = mon_out;
                             self.node_config.monitor_enabled = mon_enabled;
                             self.node_config.monitor_gain = mon_gain;
-                            need_config_save = true;
+                            self.node_config.monitor_muted = mon_muted;
+                            if audio_changed {
+                                need_config_save = true;
+                            } else {
+                                need_config_save_debounced = true;
+                            }
                             need_state_push = true;
                         }
 
@@ -2244,6 +2482,7 @@ impl StudioApp {
                         let mut tb_duck = self.audio_engine.talkback_ducking();
                         let tb_peak = self.audio_engine.talkback_peak_level().clamp(0.0, 1.0);
                         let mut tb_changed = false;
+                        let mut tb_slider_changed = false;
                         let mut tb_ptt_mode_changed = false;
                         let mut new_ui_ptt = self.ui_ptt_held;
 
@@ -2356,7 +2595,7 @@ impl StudioApp {
                                     )
                                     .changed()
                                 {
-                                    tb_changed = true;
+                                    tb_slider_changed = true;
                                 }
                                 if ui
                                     .add(
@@ -2366,7 +2605,7 @@ impl StudioApp {
                                     )
                                     .changed()
                                 {
-                                    tb_changed = true;
+                                    tb_slider_changed = true;
                                 }
                                 ui.add_space(2.0);
                                 vu_meter(ui, tb_peak);
@@ -2380,7 +2619,7 @@ impl StudioApp {
                             },
                         );
 
-                        if tb_changed {
+                        if tb_changed || tb_slider_changed {
                             self.audio_engine.configure_talkback(
                                 tb_in.clone(),
                                 tb_out.clone(),
@@ -2396,10 +2635,15 @@ impl StudioApp {
                             }
                             self.node_config.talkback_input = tb_in;
                             self.node_config.talkback_output = tb_out;
+                            self.node_config.talkback_enabled = tb_enabled;
                             self.node_config.talkback_push_to_talk = tb_ptt;
                             self.node_config.talkback_gain = tb_gain;
                             self.node_config.talkback_ducking = tb_duck;
-                            need_config_save = true;
+                            if tb_changed {
+                                need_config_save = true;
+                            } else {
+                                need_config_save_debounced = true;
+                            }
                             if tb_ptt_mode_changed {
                                 need_hotkey_sync = true;
                             }
@@ -2447,6 +2691,10 @@ impl StudioApp {
                                                 .clicked()
                                             {
                                                 self.projector_monitor_index = m.index;
+                                                self.preferred_projector_monitor = Some(m.index);
+                                                self.node_config.preferred_projector_monitor =
+                                                    Some(m.index);
+                                                need_config_save = true;
                                                 need_projector_sync = true;
                                                 need_cursor_shield_sync = true;
                                                 need_state_push = true;
@@ -2457,7 +2705,17 @@ impl StudioApp {
                                     .checkbox(&mut self.projector_topmost, "Always on top")
                                     .changed()
                                 {
+                                    self.node_config.projector_topmost = self.projector_topmost;
+                                    need_config_save = true;
                                     need_projector_sync = true;
+                                    need_state_push = true;
+                                }
+                                if ui
+                                    .checkbox(&mut self.auto_projector, "Auto-open on launch")
+                                    .changed()
+                                {
+                                    self.node_config.auto_projector = self.auto_projector;
+                                    need_config_save = true;
                                     need_state_push = true;
                                 }
                                 if ui
@@ -2751,12 +3009,28 @@ impl StudioApp {
                     },
                     UpdateStatus::Error(msg) => UpdaterStatusView::Error(msg.as_str()),
                 };
+                let backup_items: Vec<ConfigBackupItem<'_>> = self
+                    .config_backups
+                    .iter()
+                    .map(|b| ConfigBackupItem {
+                        path: b.path.to_str().unwrap_or_default(),
+                        label: b.label.as_str(),
+                        size_bytes: b.size_bytes,
+                    })
+                    .collect();
                 let act = settings_window(
                     ctx,
                     &mut self.settings_open,
                     &mut self.settings_paths_draft,
                     true,
                     true,
+                    ConfigBackupView {
+                        config_filename: "config.json",
+                        last_saved_label: self.last_config_saved_label.as_str(),
+                        status_note: self.config_backup_status.as_str(),
+                        backups: &backup_items,
+                        selected_idx: &mut self.selected_backup_idx,
+                    },
                     UpdaterView {
                         current_version: CURRENT_VERSION,
                         status: status_view,
@@ -2920,6 +3194,9 @@ impl StudioApp {
                                 self.settings_paths_draft.whisper_dir = p;
                             }
                         }
+                        let draft = self.settings_paths_draft.clone();
+                        self.apply_storage_paths(draft);
+                        need_state_push = true;
                     }
                 }
                 SettingsUiAction::OpenFolder(field) => {
@@ -2930,6 +3207,13 @@ impl StudioApp {
                     };
                     open_folder(Path::new(target));
                 }
+                SettingsUiAction::AutoCommitPaths => {
+                    let norm = self.settings_paths_draft.clone().normalized();
+                    if norm != self.node_config.storage_paths {
+                        self.apply_storage_paths(norm);
+                        need_state_push = true;
+                    }
+                }
                 SettingsUiAction::SavePaths => {
                     let draft = self.settings_paths_draft.clone();
                     self.apply_storage_paths(draft);
@@ -2938,6 +3222,28 @@ impl StudioApp {
                 SettingsUiAction::ResetPaths => {
                     self.apply_storage_paths(StoragePaths::default());
                     need_state_push = true;
+                }
+                SettingsUiAction::SaveConfigNow => {
+                    let norm = self.settings_paths_draft.clone().normalized();
+                    if norm != self.node_config.storage_paths {
+                        self.apply_storage_paths(norm);
+                    }
+                    self.save_config_now(true);
+                    need_state_push = true;
+                }
+                SettingsUiAction::RestoreBackup(path) => {
+                    match NodeConfig::restore_backup(Path::new(&path)) {
+                        Ok(cfg) => {
+                            self.apply_restored_config(cfg, event_loop);
+                        }
+                        Err(e) => {
+                            self.config_backup_status = format!("Restore failed: {e}");
+                            self.status_banner = self.config_backup_status.clone();
+                        }
+                    }
+                }
+                SettingsUiAction::OpenBackupsFolder => {
+                    open_folder(&NodeConfig::backups_dir());
                 }
                 SettingsUiAction::CheckUpdates => {
                     self.updater.check_for_updates(false);
@@ -2948,6 +3254,9 @@ impl StudioApp {
                     }
                 }
                 SettingsUiAction::RestartApp => {
+                    if self.config_dirty_since.is_some() {
+                        self.save_config_now(false);
+                    }
                     if self.hot_recorder.is_recording() {
                         self.hot_recorder
                             .stop_async(&self.video_capture, &self.audio_engine);
@@ -2965,6 +3274,14 @@ impl StudioApp {
                     }
                 }
             }
+        }
+        if need_config_save_debounced && !need_config_save {
+            self.mark_config_dirty_debounced();
+        }
+        if need_refresh_windows {
+            self.local_windows = enumerate_windows();
+            self.last_win_refresh = Instant::now();
+            need_state_push = true;
         }
         if need_paste_img {
             self.paste_clipboard_image();
@@ -3116,6 +3433,9 @@ impl ApplicationHandler for StudioApp {
             }
             match event {
                 WindowEvent::CloseRequested => {
+                    if self.config_dirty_since.is_some() {
+                        self.save_config_now(false);
+                    }
                     if self.hot_recorder.is_recording() {
                         self.hot_recorder
                             .stop_async(&self.video_capture, &self.audio_engine);
@@ -3162,6 +3482,12 @@ impl ApplicationHandler for StudioApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.process_global_hotkeys();
         self.process_network_commands(event_loop);
+        if self
+            .config_dirty_since
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
+        {
+            self.save_config_now(false);
+        }
         if let Some(rec) = self.hot_recorder.try_take_completed() {
             let label = rec
                 .mp4_path

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,6 +13,10 @@ use capture_win::window_capture::{capture_window_rgba, downscale_rgba, enumerate
 use eframe::egui;
 use image::ImageEncoder;
 use net_transport::client::{ConnectionStatus, OperatorClient};
+use protocol::config_store::{
+    backups_dir_for, format_now_utc_display, list_config_backups, load_json_with_recovery,
+    restore_config_backup, save_json_with_backup, ConfigBackupInfo, LoadOutcome, SaveOutcome,
+};
 use protocol::{
     AudioDeviceInfo, ClientMessage, HotkeyBinding, NodeStateSnapshot, OverlayId, OverlayKind,
     OverlaySpec, OverlayTransform, ServerMessage, StoragePaths, TextAlign, WindowInfo,
@@ -30,8 +35,9 @@ use studio_ui::widgets::{
     hot_record_top_button, hot_record_whisper_card, hotkey_row, layer_row, overlay_inspector,
     overlay_kind_tag, primary_button, screenshot_top_button, screenshots_card, secondary_button,
     secondary_button_full, section_card, settings_top_button, settings_window, talkback_button,
-    tally_badge, vu_meter, HotRecordUiAction, HotkeyRowAction, LayerRowAction, ScreenshotUiAction,
-    SettingsUiAction, TallyState, UpdaterStatusView, UpdaterView,
+    tally_badge, vu_meter, ConfigBackupItem, ConfigBackupView, HotRecordUiAction, HotkeyRowAction,
+    LayerRowAction, ScreenshotUiAction, SettingsUiAction, TallyState, UpdaterStatusView,
+    UpdaterView,
 };
 use uuid::Uuid;
 
@@ -71,17 +77,36 @@ impl Default for OperatorConfig {
 }
 
 impl OperatorConfig {
-    fn load() -> Self {
-        std::fs::read_to_string("operator_config.json")
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    fn config_path() -> PathBuf {
+        PathBuf::from("operator_config.json")
     }
 
-    fn save(&self) {
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write("operator_config.json", s);
+    fn backups_dir() -> PathBuf {
+        backups_dir_for(&Self::config_path())
+    }
+
+    fn load() -> (Self, Option<String>) {
+        match load_json_with_recovery::<OperatorConfig>(&Self::config_path()) {
+            LoadOutcome::Loaded(cfg) => (cfg, None),
+            LoadOutcome::RecoveredFromBackup { value, source } => (value, Some(source)),
+            LoadOutcome::NotFound => (Self::default(), None),
         }
+    }
+
+    fn save(&self) -> std::io::Result<SaveOutcome> {
+        save_json_with_backup(&Self::config_path(), self, false)
+    }
+
+    fn save_with_backup(&self) -> std::io::Result<SaveOutcome> {
+        save_json_with_backup(&Self::config_path(), self, true)
+    }
+
+    fn list_backups() -> Vec<ConfigBackupInfo> {
+        list_config_backups(&Self::config_path())
+    }
+
+    fn restore_backup(backup_path: &Path) -> std::io::Result<Self> {
+        restore_config_backup(&Self::config_path(), backup_path)
     }
 }
 
@@ -125,13 +150,34 @@ struct OperatorApp {
     settings_paths_draft: StoragePaths,
     latest_screenshot_tex: Option<(egui::TextureHandle, u32, u32)>,
     pending_overlay_screenshot: Option<Uuid>,
+    config_dirty_since: Option<Instant>,
+    last_config_saved_label: String,
+    config_backup_status: String,
+    config_backups: Vec<ConfigBackupInfo>,
+    selected_backup_idx: usize,
+    s3_win_combo_was_open: bool,
+    s2_win_combo_was_open: bool,
+    last_s3_win_refresh: Instant,
+    last_s2_win_refresh: Instant,
 }
 
 impl OperatorApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_studio_theme(&cc.egui_ctx);
 
-        let cfg = OperatorConfig::load();
+        let (cfg, recovered_from) = OperatorConfig::load();
+        let config_backups = OperatorConfig::list_backups();
+        let (status_msg, last_config_saved_label, config_backup_status) = match recovered_from {
+            Some(src) => {
+                let msg = format!("Recovered operator_config.json from backup ({src})");
+                (msg.clone(), format!("Recovered ({src})"), msg)
+            }
+            None => (
+                "Enter System 2 IP:Port and Token to connect".into(),
+                "Loaded".into(),
+                String::new(),
+            ),
+        };
         let wake_ctx = cc.egui_ctx.clone();
         let hotkeys = GlobalHotkeyManager::new(
             cfg.clean_feed_hotkey.clone(),
@@ -170,12 +216,21 @@ impl OperatorApp {
             shared_frame_tx,
             shared_frame_rx,
             clipboard: arboard::Clipboard::new().ok(),
-            status_msg: "Enter System 2 IP:Port and Token to connect".into(),
+            status_msg,
             updater,
             settings_open: false,
             settings_paths_draft: StoragePaths::default(),
             latest_screenshot_tex: None,
             pending_overlay_screenshot: None,
+            config_dirty_since: None,
+            last_config_saved_label,
+            config_backup_status,
+            config_backups,
+            selected_backup_idx: 0,
+            s3_win_combo_was_open: false,
+            s2_win_combo_was_open: false,
+            last_s3_win_refresh: Instant::now(),
+            last_s2_win_refresh: Instant::now(),
         }
     }
 
@@ -190,9 +245,64 @@ impl OperatorApp {
     }
 
     fn save_config(&mut self) {
+        self.save_config_now(false);
+    }
+
+    fn mark_config_dirty_debounced(&mut self) {
+        self.config_dirty_since = Some(Instant::now());
+    }
+
+    fn save_config_now(&mut self, force_backup: bool) {
         self.config.server_addr = self.server_addr.trim().to_string();
         self.config.token = self.token.trim().to_string();
-        self.config.save();
+        let res = if force_backup {
+            self.config.save_with_backup()
+        } else {
+            self.config.save()
+        };
+        self.config_dirty_since = None;
+        match res {
+            Ok(SaveOutcome::Unchanged) => {
+                if force_backup {
+                    self.config_backup_status = "Config unchanged".to_string();
+                }
+            }
+            Ok(SaveOutcome::Saved { backup_created }) => {
+                self.last_config_saved_label = format_now_utc_display();
+                self.config_backups = OperatorConfig::list_backups();
+                if let Some(bp) = backup_created {
+                    let fname = bp
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("backup.json");
+                    if force_backup {
+                        self.config_backup_status = format!("Saved backup: {fname}");
+                        self.status_msg = format!("Saved config & backup: {fname}");
+                    } else {
+                        self.config_backup_status.clear();
+                    }
+                } else if force_backup {
+                    self.config_backup_status = "Saved operator_config.json".to_string();
+                }
+            }
+            Err(e) => {
+                self.config_backup_status = format!("Save failed: {e}");
+                self.status_msg = format!("Config save failed: {e}");
+            }
+        }
+    }
+
+    fn apply_restored_config(&mut self, cfg: OperatorConfig) {
+        self.server_addr = cfg.server_addr.clone();
+        self.token = cfg.token.clone();
+        self.config = cfg;
+        self.config_dirty_since = None;
+        self.sync_hotkeys();
+        self.config_backups = OperatorConfig::list_backups();
+        self.selected_backup_idx = 0;
+        self.last_config_saved_label = format!("Restored {}", format_now_utc_display());
+        self.config_backup_status = "Config restored from backup".to_string();
+        self.status_msg = "Config restored from backup".to_string();
     }
 
     fn connect(&mut self) {
@@ -536,6 +646,12 @@ impl OperatorApp {
 impl eframe::App for OperatorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_network(ctx);
+        if self
+            .config_dirty_since
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
+        {
+            self.save_config_now(false);
+        }
         ctx.request_repaint_after(Duration::from_millis(16));
 
         let conn_status = self
@@ -699,13 +815,27 @@ impl eframe::App for OperatorApp {
                     bar_divider(ui);
 
                     ui.label(egui::RichText::new("Node").color(TEXT_MUTED).size(12.0));
-                    ui.add(egui::TextEdit::singleline(&mut self.server_addr).desired_width(124.0));
+                    let addr_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.server_addr).desired_width(124.0),
+                    );
+                    if addr_resp.changed() {
+                        self.mark_config_dirty_debounced();
+                    }
+                    if addr_resp.lost_focus() && self.config_dirty_since.is_some() {
+                        self.save_config_now(false);
+                    }
                     ui.label(egui::RichText::new("Token").color(TEXT_MUTED).size(12.0));
-                    ui.add(
+                    let tok_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.token)
                             .password(true)
                             .desired_width(96.0),
                     );
+                    if tok_resp.changed() {
+                        self.mark_config_dirty_debounced();
+                    }
+                    if tok_resp.lost_focus() && self.config_dirty_since.is_some() {
+                        self.save_config_now(false);
+                    }
 
                     if self.client.is_some() {
                         if secondary_button(ui, "Disconnect").clicked() {
@@ -727,6 +857,8 @@ impl eframe::App for OperatorApp {
                             self.settings_open = !self.settings_open;
                             if self.settings_open {
                                 self.settings_paths_draft = self.remote_state.storage_paths.clone();
+                                self.config_backups = OperatorConfig::list_backups();
+                                self.config_backup_status.clear();
                             }
                         }
                         if connected {
@@ -856,12 +988,16 @@ impl eframe::App for OperatorApp {
                     ui.add_space(10.0);
 
                     let mut refresh_local_win = false;
+                    let mut refresh_s2_win = false;
                     section_card(
                         ui,
                         "Live windows",
                         |ui| {
                             if secondary_button(ui, "Refresh").clicked() {
                                 refresh_local_win = true;
+                                if connected {
+                                    refresh_s2_win = true;
+                                }
                             }
                         },
                         |ui| {
@@ -871,12 +1007,19 @@ impl eframe::App for OperatorApp {
                                     .color(TEXT_MUTED)
                                     .size(11.5),
                             );
-                            egui::ComboBox::from_id_salt("s3_win_share")
+                            let cb_s3 = egui::ComboBox::from_id_salt("s3_win_share")
                                 .selected_text("Pick local window...")
                                 .truncate()
                                 .width((ui.available_width() - 2.0).max(120.0))
                                 .show_ui(ui, |ui| {
                                     let wins = self.local_windows.clone();
+                                    if wins.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new("No open windows found")
+                                                .color(TEXT_MUTED)
+                                                .size(11.5),
+                                        );
+                                    }
                                     for w in &wins {
                                         let label = truncate_label(&w.title, 34);
                                         if ui
@@ -890,6 +1033,16 @@ impl eframe::App for OperatorApp {
                                         }
                                     }
                                 });
+                            let s3_open = cb_s3.inner.is_some();
+                            if cb_s3.response.clicked()
+                                || (s3_open && !self.s3_win_combo_was_open)
+                                || (s3_open
+                                    && self.last_s3_win_refresh.elapsed()
+                                        >= Duration::from_millis(1200))
+                            {
+                                refresh_local_win = true;
+                            }
+                            self.s3_win_combo_was_open = s3_open;
 
                             ui.add_space(6.0);
                             ui.label(
@@ -897,12 +1050,24 @@ impl eframe::App for OperatorApp {
                                     .color(TEXT_MUTED)
                                     .size(11.5),
                             );
-                            egui::ComboBox::from_id_salt("s2_win_cap")
+                            let cb_s2 = egui::ComboBox::from_id_salt("s2_win_cap")
                                 .selected_text("Pick System 2 window...")
                                 .truncate()
                                 .width((ui.available_width() - 2.0).max(120.0))
                                 .show_ui(ui, |ui| {
                                     let wins = self.remote_state.local_windows.clone();
+                                    if wins.is_empty() {
+                                        let msg = if connected {
+                                            "No System 2 windows found"
+                                        } else {
+                                            "Connect to Studio Node first"
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(msg)
+                                                .color(TEXT_MUTED)
+                                                .size(11.5),
+                                        );
+                                    }
                                     for w in &wins {
                                         let label = truncate_label(&w.title, 34);
                                         if ui
@@ -941,10 +1106,26 @@ impl eframe::App for OperatorApp {
                                         }
                                     }
                                 });
+                            let s2_open = cb_s2.inner.is_some();
+                            if connected
+                                && (cb_s2.response.clicked()
+                                    || (s2_open && !self.s2_win_combo_was_open)
+                                    || (s2_open
+                                        && self.last_s2_win_refresh.elapsed()
+                                            >= Duration::from_millis(1500)))
+                            {
+                                refresh_s2_win = true;
+                            }
+                            self.s2_win_combo_was_open = s2_open;
                         },
                     );
                     if refresh_local_win {
                         self.local_windows = enumerate_windows();
+                        self.last_s3_win_refresh = Instant::now();
+                    }
+                    if refresh_s2_win {
+                        self.send(ClientMessage::RefreshWindows);
+                        self.last_s2_win_refresh = Instant::now();
                     }
 
                     if let Some(id) = remove_id {
@@ -1774,12 +1955,28 @@ impl eframe::App for OperatorApp {
                 },
                 UpdateStatus::Error(msg) => UpdaterStatusView::Error(msg.as_str()),
             };
+            let backup_items: Vec<ConfigBackupItem<'_>> = self
+                .config_backups
+                .iter()
+                .map(|b| ConfigBackupItem {
+                    path: b.path.to_str().unwrap_or_default(),
+                    label: b.label.as_str(),
+                    size_bytes: b.size_bytes,
+                })
+                .collect();
             let act = settings_window(
                 ctx,
                 &mut self.settings_open,
                 &mut self.settings_paths_draft,
                 connected,
                 false,
+                ConfigBackupView {
+                    config_filename: "operator_config.json",
+                    last_saved_label: self.last_config_saved_label.as_str(),
+                    status_note: self.config_backup_status.as_str(),
+                    backups: &backup_items,
+                    selected_idx: &mut self.selected_backup_idx,
+                },
                 UpdaterView {
                     current_version: CURRENT_VERSION,
                     status: status_view,
@@ -1789,6 +1986,16 @@ impl eframe::App for OperatorApp {
                 SettingsUiAction::None
                 | SettingsUiAction::BrowsePath(_)
                 | SettingsUiAction::OpenFolder(_) => {}
+                SettingsUiAction::AutoCommitPaths => {
+                    if connected {
+                        let normalized = self.settings_paths_draft.clone().normalized();
+                        if normalized != self.remote_state.storage_paths {
+                            self.settings_paths_draft = normalized.clone();
+                            self.send(ClientMessage::SetStoragePaths(normalized));
+                            self.status_msg = "Auto-saved storage paths to Studio Node".into();
+                        }
+                    }
+                }
                 SettingsUiAction::SavePaths => {
                     let normalized = self.settings_paths_draft.clone().normalized();
                     self.settings_paths_draft = normalized.clone();
@@ -1801,6 +2008,28 @@ impl eframe::App for OperatorApp {
                     self.send(ClientMessage::SetStoragePaths(defaults));
                     self.status_msg = "Reset storage paths to defaults".into();
                 }
+                SettingsUiAction::SaveConfigNow => {
+                    self.save_config_now(true);
+                    if connected {
+                        let normalized = self.settings_paths_draft.clone().normalized();
+                        if normalized != self.remote_state.storage_paths {
+                            self.settings_paths_draft = normalized.clone();
+                            self.send(ClientMessage::SetStoragePaths(normalized));
+                        }
+                    }
+                }
+                SettingsUiAction::RestoreBackup(path) => {
+                    match OperatorConfig::restore_backup(Path::new(&path)) {
+                        Ok(cfg) => self.apply_restored_config(cfg),
+                        Err(e) => {
+                            self.config_backup_status = format!("Restore failed: {e}");
+                            self.status_msg = self.config_backup_status.clone();
+                        }
+                    }
+                }
+                SettingsUiAction::OpenBackupsFolder => {
+                    open_folder(&OperatorConfig::backups_dir());
+                }
                 SettingsUiAction::CheckUpdates => {
                     self.updater.check_for_updates(false);
                 }
@@ -1810,6 +2039,9 @@ impl eframe::App for OperatorApp {
                     }
                 }
                 SettingsUiAction::RestartApp => {
+                    if self.config_dirty_since.is_some() {
+                        self.save_config_now(false);
+                    }
                     self.disconnect();
                     match relaunch_current_exe() {
                         Ok(()) => {
@@ -1821,6 +2053,12 @@ impl eframe::App for OperatorApp {
                     }
                 }
             }
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.config_dirty_since.is_some() {
+            self.save_config_now(false);
         }
     }
 }
@@ -1839,6 +2077,25 @@ fn outputs_resolve_same(a: Option<&str>, b: Option<&str>, outputs: &[AudioDevice
         (Some(x), Some(y)) => x == y,
         (None, None) => true,
         _ => false,
+    }
+}
+
+fn open_folder(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(target_os = "windows")]
+    {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let _ = std::process::Command::new("explorer").arg(abs).spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
     }
 }
 

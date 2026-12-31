@@ -1,5 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use protocol::config_store::{
+    backups_dir_for, list_config_backups, load_json_with_recovery, restore_config_backup,
+    save_json_with_backup, ConfigBackupInfo, LoadOutcome, SaveOutcome,
+};
 use protocol::HotkeyBinding;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -43,6 +47,11 @@ pub struct NodeConfig {
     pub auto_projector: bool,
     pub preferred_projector_monitor: Option<usize>,
 
+    #[serde(default)]
+    pub video_device: Option<String>,
+    #[serde(default = "default_true")]
+    pub projector_topmost: bool,
+
     #[serde(default = "default_clean_feed_hotkey")]
     pub clean_feed_hotkey: Option<HotkeyBinding>,
     #[serde(default = "default_talkback_hotkey")]
@@ -58,6 +67,8 @@ pub struct NodeConfig {
     pub audio_passthrough: bool,
     #[serde(default = "default_gain")]
     pub audio_gain: f32,
+    #[serde(default)]
+    pub audio_muted: bool,
 
     #[serde(default)]
     pub monitor_output: Option<String>,
@@ -65,11 +76,15 @@ pub struct NodeConfig {
     pub monitor_enabled: bool,
     #[serde(default = "default_gain")]
     pub monitor_gain: f32,
+    #[serde(default)]
+    pub monitor_muted: bool,
 
     #[serde(default)]
     pub talkback_input: Option<String>,
     #[serde(default)]
     pub talkback_output: Option<String>,
+    #[serde(default)]
+    pub talkback_enabled: bool,
     #[serde(default)]
     pub talkback_push_to_talk: bool,
     #[serde(default = "default_gain")]
@@ -106,6 +121,8 @@ impl Default for NodeConfig {
             token: format!("studio-{}", &short[..8]),
             auto_projector: false,
             preferred_projector_monitor: None,
+            video_device: None,
+            projector_topmost: true,
             clean_feed_hotkey: default_clean_feed_hotkey(),
             talkback_hotkey: default_talkback_hotkey(),
             hot_record_hotkey: default_hot_record_hotkey(),
@@ -113,11 +130,14 @@ impl Default for NodeConfig {
             audio_output: None,
             audio_passthrough: false,
             audio_gain: default_gain(),
+            audio_muted: false,
             monitor_output: None,
             monitor_enabled: false,
             monitor_gain: default_gain(),
+            monitor_muted: false,
             talkback_input: None,
             talkback_output: None,
+            talkback_enabled: false,
             talkback_push_to_talk: false,
             talkback_gain: default_gain(),
             talkback_ducking: default_ducking(),
@@ -139,20 +159,35 @@ impl NodeConfig {
         PathBuf::from("config.json")
     }
 
-    pub fn load_or_create() -> Self {
-        let path = Self::config_path();
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<NodeConfig>(&text) {
-                return cfg;
-            }
-        }
-        let cfg = Self::default();
-        let _ = cfg.save();
-        cfg
+    pub fn backups_dir() -> PathBuf {
+        backups_dir_for(&Self::config_path())
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self).unwrap_or_default();
-        std::fs::write(Self::config_path(), text)
+    pub fn load_or_create() -> (Self, Option<String>) {
+        match load_json_with_recovery::<NodeConfig>(&Self::config_path()) {
+            LoadOutcome::Loaded(cfg) => (cfg, None),
+            LoadOutcome::RecoveredFromBackup { value, source } => (value, Some(source)),
+            LoadOutcome::NotFound => {
+                let cfg = Self::default();
+                let _ = cfg.save();
+                (cfg, None)
+            }
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<SaveOutcome> {
+        save_json_with_backup(&Self::config_path(), self, false)
+    }
+
+    pub fn save_with_backup(&self) -> std::io::Result<SaveOutcome> {
+        save_json_with_backup(&Self::config_path(), self, true)
+    }
+
+    pub fn list_backups() -> Vec<ConfigBackupInfo> {
+        list_config_backups(&Self::config_path())
+    }
+
+    pub fn restore_backup(backup_path: &Path) -> std::io::Result<Self> {
+        restore_config_backup(&Self::config_path(), backup_path)
     }
 }

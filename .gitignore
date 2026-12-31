@@ -10,3 +10,8 @@ Thumbs.db
 /screenshots/
 *.exe.old
 /.update_staging/
+config.json.bak
+operator_config.json.bak
+config.json.corrupt.*
+operator_config.json.corrupt.*
+/config_backups/

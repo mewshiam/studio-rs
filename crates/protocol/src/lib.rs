@@ -3,6 +3,8 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
+pub mod config_store;
+
 pub const DEFAULT_PORT: u16 = 9420;
 pub const MAX_FRAME_SIZE: usize = 32 * 1024 * 1024;
 pub const TEST_PATTERN_DEVICE_ID: &str = "__test_pattern__";
@@ -500,6 +502,7 @@ pub enum ClientMessage {
     },
     RefreshDevices,
     Ping(u64),
+    RefreshWindows,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -694,6 +697,7 @@ mod tests {
         });
         roundtrip_client(ClientMessage::RefreshDevices);
         roundtrip_client(ClientMessage::Ping(999));
+        roundtrip_client(ClientMessage::RefreshWindows);
     }
 
     #[test]

@@ -2131,11 +2131,30 @@ pub enum SettingsUiAction {
     None,
     BrowsePath(SettingsPathField),
     OpenFolder(SettingsPathField),
+    AutoCommitPaths,
     SavePaths,
     ResetPaths,
+    SaveConfigNow,
+    RestoreBackup(String),
+    OpenBackupsFolder,
     CheckUpdates,
     InstallUpdate,
     RestartApp,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigBackupItem<'a> {
+    pub path: &'a str,
+    pub label: &'a str,
+    pub size_bytes: u64,
+}
+
+pub struct ConfigBackupView<'a> {
+    pub config_filename: &'a str,
+    pub last_saved_label: &'a str,
+    pub status_note: &'a str,
+    pub backups: &'a [ConfigBackupItem<'a>],
+    pub selected_idx: &'a mut usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2159,13 +2178,14 @@ pub struct UpdaterView<'a> {
     pub status: UpdaterStatusView<'a>,
 }
 
-/// Shared modal Settings window covering Storage Paths and In-App GitHub Release Self-Updater.
+/// Shared modal Settings window covering Storage Paths, Config & Backups, and In-App Updater.
 pub fn settings_window(
     ctx: &egui::Context,
     open: &mut bool,
     paths_draft: &mut StoragePaths,
     can_edit_paths: bool,
     allow_local_browse: bool,
+    backup_view: ConfigBackupView<'_>,
     updater: UpdaterView<'_>,
 ) -> SettingsUiAction {
     let mut action = SettingsUiAction::None;
@@ -2228,11 +2248,18 @@ pub fn settings_window(
                         ui.spacing_mut().item_spacing.x = 5.0;
                         let reserve = if allow_local_browse { 132.0 } else { 0.0 };
                         let edit_w = (ui.available_width() - reserve).max(160.0);
-                        ui.add(
+                        let resp = ui.add(
                             egui::TextEdit::singleline(value)
                                 .desired_width(edit_w)
                                 .font(FontId::monospace(11.5)),
                         );
+                        if (resp.lost_focus()
+                            || (resp.has_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                            && action == SettingsUiAction::None
+                        {
+                            action = SettingsUiAction::AutoCommitPaths;
+                        }
                         if allow_local_browse {
                             if ui
                                 .add(
@@ -2281,7 +2308,83 @@ pub fn settings_window(
             ui.separator();
             ui.add_space(4.0);
 
-            // Section 2: Application Updates
+            // Section 2: Config & Backups
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Config & Backups")
+                        .color(TEXT_PRIMARY)
+                        .size(13.5)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Auto-save active · {} · {} backups",
+                        backup_view.config_filename,
+                        backup_view.backups.len()
+                    ))
+                    .color(TEXT_MUTED)
+                    .size(11.0),
+                );
+            });
+            ui.label(
+                RichText::new(format!("Last saved: {}", backup_view.last_saved_label))
+                    .font(FontId::monospace(10.5))
+                    .color(TEXT_SECONDARY),
+            );
+            if !backup_view.status_note.is_empty() {
+                ui.label(
+                    RichText::new(backup_view.status_note)
+                        .color(WARN_AMBER)
+                        .size(10.5),
+                );
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if primary_button(ui, "Save & Backup Now", None).clicked() {
+                    action = SettingsUiAction::SaveConfigNow;
+                }
+                if secondary_button(ui, "Open Backups").clicked() {
+                    action = SettingsUiAction::OpenBackupsFolder;
+                }
+            });
+            if !backup_view.backups.is_empty() {
+                let max_idx = backup_view.backups.len() - 1;
+                if *backup_view.selected_idx > max_idx {
+                    *backup_view.selected_idx = 0;
+                }
+                let sel = backup_view.backups[*backup_view.selected_idx];
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let combo_w = (ui.available_width() - 86.0).max(160.0);
+                    egui::ComboBox::from_id_salt("cfg_backup_select")
+                        .selected_text(format!("{} ({} B)", sel.label, sel.size_bytes))
+                        .truncate()
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            for (i, item) in backup_view.backups.iter().enumerate() {
+                                if ui
+                                    .selectable_label(
+                                        *backup_view.selected_idx == i,
+                                        format!("{} ({} B)", item.label, item.size_bytes),
+                                    )
+                                    .clicked()
+                                {
+                                    *backup_view.selected_idx = i;
+                                }
+                            }
+                        });
+                    if secondary_button(ui, "Restore").clicked() {
+                        let chosen = backup_view.backups[*backup_view.selected_idx];
+                        action = SettingsUiAction::RestoreBackup(chosen.path.to_string());
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            // Section 3: Application Updates
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("App Updates")
